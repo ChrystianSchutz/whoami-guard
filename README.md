@@ -177,6 +177,11 @@ The shim also reads request bodies and headers given as files (`-d @body.json`, 
   and MCP calls only. Shell commands are always scanned: a shell line can name an allowed host and still send
   elsewhere (pipes, substitutions, git `host:path`). A `git push origin` names no identity and passes; a push to a
   URL that contains your name is blocked.
+- `own_hosts`: extra machines of yours, as globs (`*.corp.example`) or networks (`198.51.100.0/24`). Your login name
+  (`user@host`, a `User` line in an ssh config, `/Users/<name>/` paths) is allowed in `ssh`, `scp`, `sftp` and
+  `rsync` commands when every host in the command is yours: loopback, private, link-local and CGNAT addresses,
+  `localhost`, `*.local`, `*.ts.net`, the `own_hosts` patterns and the `Host` aliases in `~/.ssh/config`. Your
+  e-mail address is blocked there as everywhere, and so is your name in a request to any other host.
 - `ignore`: strings cut out of a tool call (case-insensitive) before matching, for harmless text that contains your
   name, such as a project folder named after you (`cd ~/work/firstlast-blog && npm install`). Your identity elsewhere
   in the same call is still caught. Keep entries specific: anything listed here is never inspected. `ignore` only hides name matches inside one literal token (no spaces, `%` or encoded forms): your e-mail is always checked on the

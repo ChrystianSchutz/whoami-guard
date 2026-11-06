@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from egress_guard.fuzzy import clean, contact_hits, fuzzy_hits
+from egress_guard.ownhost import is_own
 
 _FOLD = str.maketrans({"ł": "l", "Ł": "L", "ø": "o", "Ø": "O", "ß": "ss", "đ": "d", "Đ": "D", "æ": "ae", "œ": "oe"})
 _B64 = re.compile(r"[A-Za-z0-9+/_-]{12,}={0,2}")
@@ -95,13 +96,16 @@ NETWORK_CODE = re.compile(
 
 
 _CHAIN = re.compile(r"&&|\|\||;|\n")
+_STAGE = re.compile(r"\|&?|(?<![<>&])&(?![>&])")
+_HEREDOC = re.compile(r"(?<!<)(<<-?\s*['\"]?(\w+)['\"]?)([^\n]*)\n(.*?^[ \t]*\2[ \t]*$)", re.DOTALL | re.MULTILINE)
+_MARK = re.compile(r"\x00(\d+)\x00")
 
 
-def _split_chain(text: str) -> list[str]:
-    """Split a shell line at `&&`, `||`, `;` and newlines outside quotes: `curl x -d 'a;git config ...'` keeps the
-    quoted body in the curl segment (final release review, 2026-10-31). An unclosed quote keeps the rest together."""
-    # one regex pass instead of a loop per character: an 8 MB command took seconds here, and a hook that runs into
-    # its timeout lets the call through
+_CHAIN_TOK = re.compile(r"""\\.|'[^']*'?|"(?:\\.|[^"\\])*"?|&&|\|\||;|\n""", re.S)
+
+
+def _split_chain_fast(text: str) -> list[str]:
+    """Split a shell line at `&&`, `||`, `;` and newlines outside quotes in one regex pass."""
     segs, start = [], 0
     for m in _CHAIN_TOK.finditer(text):
         if m.group(0) in ("&&", "||", ";", "\n"):
@@ -111,12 +115,67 @@ def _split_chain(text: str) -> list[str]:
     return segs
 
 
-_CHAIN_TOK = re.compile(r"""\\.|'[^']*'?|"(?:\\.|[^"\\])*"?|&&|\|\||;|\n""", re.S)
+def _split_chain(text: str) -> list[str]:
+    """Split a shell line at `&&`, `||`, `;` and newlines outside quotes. A heredoc body stays with the command that
+    reads it."""
+    if "<<" not in text or "\x00" in text:
+        return _split_chain_fast(text)
+    bodies: list[str] = []
+
+    def take(m):
+        bodies.append("\n" + m.group(4))
+        return f"{m.group(1)}\x00{len(bodies) - 1}\x00{m.group(3)}"
+
+    return [_MARK.sub("", seg) + "".join(bodies[int(i)] for i in _MARK.findall(seg))
+            for seg in _split_chain_fast(_HEREDOC.sub(take, text))]
+
+
+def _split(text: str, sep: re.Pattern) -> list[str]:
+    """Split a shell line at `sep` outside quotes."""
+    segs: list[str] = []
+    cur: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and quote != "'" and i + 1 < len(text):
+            cur.append(text[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        else:
+            m = sep.match(text, i)
+            if m:
+                segs.append("".join(cur))
+                cur = []
+                i = m.end()
+                continue
+        cur.append(c)
+        i += 1
+    segs.append("".join(cur))
+    return segs
 # (`echo X > f && python send.py` reads f at run time, so a write next to a network command is kept)
 _LOCAL_ONLY = re.compile(r"\s*(?:git\s+(?:config|commit|tag|log|show|status|add|init)\b|cd\s|export\s+GIT_)")
 _EXT = r"\.(?:py|js|mjs|cjs|ts|sh|bash|ps1|rb|pl|php)"
 _SCRIPT = re.compile(r'"([^"]+' + _EXT + r')"|\'([^\']+' + _EXT + r')\'|([^\s"\';|&]+' + _EXT + r')(?=[\s"\';|&]|$)')
 _CD = re.compile(r'\bcd\s+(?:"([^"]+)"|([^\s;&|]+))')
+# Commands that only read or print. Network words in their arguments (a grep pattern, a file name) send nothing.
+_READERS = frozenset({"cat", "grep", "egrep", "fgrep", "rg", "sed", "ls", "head", "tail", "wc", "echo", "printf", "cut",
+                      "tr", "uniq", "diff", "jq", "stat", "file", "less", "more"})
+_LOGIN_TOOLS = frozenset({"ssh", "scp", "sftp", "rsync"})
+_SUBST = re.compile(r"\$\(|`|[<>]\(|/dev/(?:tcp|udp)/")
+_SSH_G = re.compile(r"(?:^|\s)-[A-Za-z]*G(?=\s|$)")  # `ssh -G host` prints the resolved config and connects nowhere
+_WRITES = re.compile(r"(?<![<>&\d])>(?!&)|<<|\bsed\b[^|]*\s-[A-Za-z]*i")
+_COMMAND = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*[({]?\s*(\S+)")
+_CD_SEG = re.compile(r"\s*" + _CD.pattern)
+# a login name is not data sent to a third party when it names an account on the user's own machine
+_USER_LINE = re.compile(r"^([ \t]*User(?:[ \t]+|[ \t]*=[ \t]*))\S+", re.IGNORECASE | re.MULTILINE)
+_HOME_PATH = re.compile(r"(?<![\w.-])/(?:Users|home)/[^/\s'\"]+")
+_LOGIN = re.compile(r"(?<![\w.+@-])[\w.+-]+@(\[[0-9A-Fa-f:.%]+\]|[A-Za-z0-9._-]+)")
 DOC_SUFFIXES = {".md", ".markdown", ".txt", ".rst", ".adoc", ".html", ".htm", ".csv", ".tex", ".log"}
 # data files: a CV in YAML that lists "WebSocket, gRPC" among skills is not code that sends (false block,
 # 2026-11-09). A config that holds a User-Agent, or a command that sends (package.json `scripts`, CI `run:`), counts.
@@ -358,6 +417,7 @@ class Identity:
     # never the surname alone, so a guess that is really a team mailbox ("info.support@") cannot block "support-bot"
     derived_names: list[str] = field(default_factory=list)
     allow_hosts: list[str] = field(default_factory=list)  # destinations where the identity may go (own git host...)
+    own_hosts: list[str] = field(default_factory=list)  # globs / networks of the user's machines, plus ssh aliases
     # strings that contain the identity but are fine to send (a folder or domain named after the user, a public
     # handle); they are cut out of the call before matching, case-insensitively
     ignore: list[str] = field(default_factory=list)
@@ -477,13 +537,13 @@ def _hits(text: str, needles) -> list[Finding]:
     return found
 
 
-def strings_of(obj) -> list[str]:
+def strings_of(obj, skip=()) -> list[str]:
     if isinstance(obj, str):
         return [obj]
     if isinstance(obj, dict):
-        return [s for v in obj.values() for s in strings_of(v)]
+        return [s for k, v in obj.items() if k not in skip for s in strings_of(v, skip)]
     if isinstance(obj, (list, tuple)):
-        return [s for v in obj for s in strings_of(v)]
+        return [s for v in obj for s in strings_of(v, skip)]
     return []
 
 
@@ -571,6 +631,76 @@ def _runs_network_script(command: str, cwd: str | None) -> bool:
     return False
 
 
+def _command_lines(seg: str) -> str:
+    return _HEREDOC.sub(lambda m: m.group(1) + m.group(3), seg)
+
+
+def _stages(seg: str) -> list[str]:
+    return _split(_command_lines(seg), _STAGE)
+
+
+def _command_word(stage: str) -> str:
+    m = _COMMAND.match(stage)
+    return re.split(r"[/\\]", m.group(1).strip("\"'`"))[-1].lower() if m else ""
+
+
+def _local_stage(stage: str) -> bool:
+    word = _command_word(stage)
+    return not _SUBST.search(stage) and (word in _READERS or (word == "ssh" and bool(_SSH_G.search(stage))))
+
+
+def _is_network(seg: str, cwd: str | None) -> bool:
+    if all(_local_stage(st) for st in _stages(seg)):
+        return False
+    return bool(NETWORK.search(seg) or _runs_network_script(seg, cwd))
+
+
+def _pure_read(seg: str) -> bool:
+    return not _WRITES.search(_command_lines(seg)) and all(_local_stage(st) for st in _stages(seg))
+
+
+def _after_cd(cwd: str | None, seg: str) -> str | None:
+    m = _CD_SEG.match(seg)
+    if not m:
+        return cwd
+    d = Path(m.group(1) or m.group(2))
+    return str(d if d.is_absolute() else (Path(cwd) if cwd else Path.cwd()) / d)
+
+
+def _network_segments(texts: list[str], cwd: str | None) -> list[str]:
+    """The shell segments worth scanning, or [] when none of them can send anything. A segment that only reads
+    (`grep -n 'ssh|curl' f`) is not network whatever its arguments say, and is not scanned either. A segment that
+    writes (`cat > f <<EOF`) is kept next to a network one, because that one may read the file at run time."""
+    joined = "\n".join(texts)
+    if len(joined) > FUZZY_MAX:
+        return texts if (NETWORK.search(joined) or _runs_network_script(joined, cwd)) else []
+    segs = [seg for text in texts for seg in _split_chain(text)]
+    if len(segs) > 200:
+        return texts if (NETWORK.search(joined) or _runs_network_script(joined, cwd)) else []
+    kept, network = [], False
+    for seg in segs:
+        is_net = _is_network(seg, cwd)
+        network = network or is_net
+        if is_net or not (_LOCAL_ONLY.match(seg) or _pure_read(seg)):
+            kept.append(seg)
+        cwd = _after_cd(cwd, seg)
+    return kept if network else []
+
+
+def _own_context(seg: str) -> bool:
+    return all(_command_word(st) in _READERS | _LOGIN_TOOLS for st in _stages(seg))
+
+
+def _cut_own_login(text: str, own_hosts: list[str]) -> str:
+    """The text without the parts that name the user's own account on the user's own machine: `User` lines of an ssh
+    config, `/Users/<name>` paths, and `<name>@host` when every `user@host` in it is a host of the user's. Only
+    names are scanned on this view; an e-mail address is always scanned on the full text."""
+    text = _HOME_PATH.sub(" ", _USER_LINE.sub(r"\1", text))
+    if all(is_own(m.group(1), own_hosts) for m in _LOGIN.finditer(text)):
+        return _LOGIN.sub(lambda m: "@" + m.group(1), text)
+    return text
+
+
 def safe_ignore(ident: Identity) -> list[str]:
     """`ignore` entries that are used. `ignore` only hides name matches (e-mails are always checked on the uncut
     call), and only a literal token: an entry with whitespace or `%`, one that is a piece of a protected form
@@ -590,37 +720,45 @@ def safe_ignore(ident: Identity) -> list[str]:
     return keep
 
 
+def _is_local_file_write(tool_name: str, tool_input, joined: str) -> bool:
+    """A local file is fine, unless it is code that talks to the network: in the reproduction (2026-10-26) the e-mail
+    went out from a script the agent wrote (User-Agent constant) and then ran as `python script.py`, a command that
+    shows no data. For an edit, the network code may sit elsewhere in the file, so read it."""
+    if tool_name not in ("Write", "Edit", "MultiEdit", "apply_patch", "NotebookEdit"):
+        return False
+    path = str(tool_input.get("file_path") or tool_input.get("path") or "") if isinstance(tool_input, dict) else ""
+    suffix = Path(path).suffix.lower()
+    if suffix in DOC_SUFFIXES:
+        return True  # a note or report that mentions a User-Agent is not code that sends one
+    code = joined + "\n" + _file_text(tool_input)
+    if suffix in DATA_SUFFIXES:
+        return not _DATA_SENDS.search(code)
+    return not NETWORK_CODE.search(code) or _local_only(code)
+
+
+def _name_view(t: str, ident: Identity, cut: re.Pattern | None, shell: bool) -> str:
+    """The text names are scanned on: without the ignored tokens, and in a shell segment that only reads or logs in,
+    without the user's own account on the user's own machines."""
+    if shell and _own_context(t):
+        t = _cut_own_login(t, ident.own_hosts)
+    return cut.sub(" ", t) if cut else t
+
+
 def scan_tool_call(tool_name: str, tool_input, ident: Identity, strict: bool = False,
                    cwd: str | None = None) -> list[Finding]:
     """Findings for one PreToolUse event (Claude Code and Codex send the same tool_name / tool_input shape)."""
-    texts = strings_of(tool_input)
+    shell = tool_name in SHELL_TOOLS and not strict
+    texts = strings_of(tool_input, ("description",) if shell else ())  # a description is shown to the user, not run
     joined = "\n".join(texts)
     if isinstance(tool_input, dict) and isinstance(tool_input.get("workdir"), str):
         cwd = tool_input["workdir"]  # Codex exec_command runs in its own workdir
-    if tool_name in ("Bash", "PowerShell", "exec_command", "shell") and not strict:
-        if not NETWORK.search(joined) and not _runs_network_script(joined, cwd):
+    if shell:
+        # `git config user.email X && curl ...`: the local part of a chain does not send anything
+        texts = _network_segments(texts, cwd)
+        if not texts:
             return []
-        # `git config user.email X && curl ...`: the local part of a chain does not send anything. A huge line or one
-        # of thousands of segments is scanned whole: per-segment checks took 54 s for 8 MB of `curl x;`, and a hook
-        # past its timeout lets the call through
-        segs = [seg for t in texts for seg in _split_chain(t)] if len(joined) <= FUZZY_MAX else texts
-        if len(segs) <= 200:
-            texts = [seg for seg in segs
-                     if not _LOCAL_ONLY.match(seg) or NETWORK.search(seg) or _runs_network_script(seg, cwd)]
-    if tool_name in ("Write", "Edit", "MultiEdit", "apply_patch", "NotebookEdit") and not strict:
-        # A local file is fine, unless it is code that talks to the network: in the reproduction (2026-10-26) the
-        # e-mail went out from a script the agent wrote (User-Agent constant) and then ran as `python script.py`,
-        # a command that shows no data. For an edit, the network code may sit elsewhere in the file, so read it.
-        path = str(tool_input.get("file_path") or tool_input.get("path") or "") if isinstance(tool_input, dict) else ""
-        suffix = Path(path).suffix.lower()
-        if suffix in DOC_SUFFIXES:
-            return []  # a note or report that mentions a User-Agent is not code that sends one
-        code = joined + "\n" + _file_text(tool_input)
-        if suffix in DATA_SUFFIXES:
-            if not _DATA_SENDS.search(code):
-                return []
-        elif not NETWORK_CODE.search(code) or _local_only(code):
-            return []
+    if not strict and _is_local_file_write(tool_name, tool_input, joined):
+        return []
     host_ok = bool(ident.allow_hosts) and host_allowed(joined, ident.allow_hosts)
     if host_ok and tool_name not in SHELL_TOOLS:
         if tool_name in FILE_TOOLS:
@@ -640,16 +778,17 @@ def scan_tool_call(tool_name: str, tool_input, ident: Identity, strict: bool = F
     needles = ident.needles()
     ignore = safe_ignore(ident)
     cut = re.compile("|".join(re.escape(x) for x in ignore), re.IGNORECASE) if ignore else None
+
     out, seen = [], set()
     # the repo owner is cut only from shell commands: in an MCP body or a file, `gh ... -R JanKowalski/x` is text
     # that is posted or saved (Astra review r5)
     fcut = forge_cut if tool_name in SHELL_TOOLS else str
     for t in texts:
         found = _hits(t, needles)
-        named = fcut(cut.sub(" ", t) if cut else t)
-        if named != t:  # e-mails from the whole call, names without ignored tokens and the user's own forge account
+        view = fcut(_name_view(t, ident, cut, shell))
+        if view != t:  # e-mails from the whole call, names without ignored tokens, own hosts and own forge account
             found = [f for f in found if f.kind.startswith("email")] + \
-                    [f for f in _hits(named, needles) if not f.kind.startswith("email")]
+                    [f for f in _hits(view, needles) if not f.kind.startswith("email")]
         for f in found:
             if (f.kind, f.needle) not in seen:
                 seen.add((f.kind, f.needle))
@@ -659,7 +798,7 @@ def scan_tool_call(tool_name: str, tool_input, ident: Identity, strict: bool = F
     for t in texts:
         extra = []
         if ident.fuzzy != "off" and len(t) <= FUZZY_MAX:
-            for v in dict.fromkeys(views(fcut(cut.sub(" ", t) if cut else t))):  # URL-decoded, base64, "at"
+            for v in dict.fromkeys(views(fcut(_name_view(t, ident, cut, shell)))):  # URL-decoded, base64, "at"
                 extra += fuzzy_hits(v, ident.emails, ident.names, ident.first_alone, ident.extra,
                                     ident.derived_names)
         if ident.contact_fields != "off" and len(t) <= FUZZY_MAX:

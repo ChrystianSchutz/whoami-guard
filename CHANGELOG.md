@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+Fewer false alarms on a login name (fork `fix/username-context`):
+
+- A shell segment that only reads (`grep`, `rg`, `cat`, `sed`, `ls`, `ssh -G` ...) is not network, whatever its
+  arguments say: a grep pattern with `ssh` or `curl` in it, or a grep over a script that has network code, no longer
+  makes the line count as a request. A reader next to a real network command is not scanned either, a writer is.
+- The bare login name is allowed as `user@host` for `ssh`, `scp`, `sftp` and `rsync` when every host in the command
+  is the user's own (private, link-local, CGNAT, loopback, `localhost`, `*.local`, `*.ts.net`, `own_hosts` in
+  identity.json, `Host` aliases in `~/.ssh/config`), as a `User` line and as a `/Users/<name>` path. E-mail
+  addresses are unchanged.
+- A heredoc body stays with the command that reads it when a line is split, so quotes and words in it no longer
+  decide whether another command is network.
+- The `description` of a shell call is shown to the user, not run, and is not scanned.
+
 ## 0.3.0 (2026-12-14)
 
 - Run `whoami-guard-codex` to install or repair your Codex PreToolUse hook.

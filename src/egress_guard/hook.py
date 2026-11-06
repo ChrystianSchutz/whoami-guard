@@ -4,7 +4,7 @@
     HTTP hook (Claude Code):     python -I -m egress_guard.hook --serve 127.0.0.1:8977
 
 Identity comes from ~/.egress-guard/identity.json ({"emails": [...], "names": [...], "extra": [...],
-"allow_hosts": [...], "strict": false}); when the file has no e-mail or name, we add `git config user.email` /
+"allow_hosts": [...], "own_hosts": [...], "strict": false}); when the file has no e-mail or name, we add `git config user.email` /
 `user.name` and the Claude Code account e-mail from ~/.claude.json (read locally, never sent anywhere), plus the
 "First Last" spelled by a "first.last@" address (full name only; not for role mailboxes such as info.support@) and,
 verbatim, a git user.name that carries a machine label (not when every word is a label, e.g. "Admin User").
@@ -26,6 +26,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from egress_guard.ownhost import ssh_aliases
 from egress_guard.scan import ASK_KINDS, FUZZY_MAX, SHELL_TOOLS, Identity, scan_tool_call
 
 HOME = Path(os.environ.get("EGRESS_GUARD_HOME", Path.home() / ".egress-guard"))
@@ -57,6 +58,7 @@ def load_identity() -> tuple[Identity, bool]:
         cfg = json.loads(f.read_text(encoding="utf-8"))
     ident = Identity(emails=list(cfg.get("emails", [])), names=list(cfg.get("names", [])),
                      extra=list(cfg.get("extra", [])), allow_hosts=list(cfg.get("allow_hosts", [])),
+                     own_hosts=list(cfg.get("own_hosts", [])) + ssh_aliases(),
                      ignore=list(cfg.get("ignore", [])), fuzzy=str(cfg.get("fuzzy", "ask")),
                      contact_fields=str(cfg.get("contact_fields", "ask")),
                      allow_emails=list(cfg.get("allow_emails", [])) + list(cfg.get("contact_alias", [])), first_alone=bool(cfg.get("first_alone", False)),
