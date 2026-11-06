@@ -168,7 +168,9 @@ _READERS = frozenset({"cat", "grep", "egrep", "fgrep", "rg", "sed", "ls", "head"
                       "tr", "uniq", "diff", "jq", "stat", "file", "less", "more"})
 _LOGIN_TOOLS = frozenset({"ssh", "scp", "sftp", "rsync"})
 _SUBST = re.compile(r"\$\(|`|[<>]\(|/dev/(?:tcp|udp)/")
-_SSH_G = re.compile(r"(?:^|\s)-[A-Za-z]*G(?=\s|$)")  # `ssh -G host` prints the resolved config and connects nowhere
+_SSH_ARG_OPTS = frozenset("bcDEeFIiJLlmOopQRSWw")
+# a command that sends requests, as ssh could run it on the far side
+_SENDER = re.compile(NETWORK_CODE.pattern + r"|\bgh\s+api\b|(?<![\w/.-])(?:https?|httpie|xh)\s", re.IGNORECASE)
 _WRITES = re.compile(r"(?<![<>&\d])>(?!&)|<<|\bsed\b[^|]*\s-[A-Za-z]*i")
 _COMMAND = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*[({]?\s*(\S+)")
 _CD_SEG = re.compile(r"\s*" + _CD.pattern)
@@ -644,9 +646,35 @@ def _command_word(stage: str) -> str:
     return re.split(r"[/\\]", m.group(1).strip("\"'`"))[-1].lower() if m else ""
 
 
+def _cluster(flags: str) -> tuple[bool, bool]:
+    """(`-G` comes before any option that takes a value, the next word is the value of the last option)."""
+    for i, ch in enumerate(flags):
+        if ch == "G":
+            return True, False
+        if ch in _SSH_ARG_OPTS:
+            return False, i == len(flags) - 1
+    return False, False
+
+
+def _ssh_prints_config(stage: str) -> bool:
+    """`ssh [options] -G host` prints the resolved config and connects nowhere; a `-G` after the host belongs to
+    the remote command."""
+    skip = False
+    for tok in stage[_COMMAND.match(stage).end():].split():
+        if skip:
+            skip = False
+            continue
+        if not tok.startswith("-"):
+            return False
+        printed, skip = _cluster(tok[1:])
+        if printed:
+            return True
+    return False
+
+
 def _local_stage(stage: str) -> bool:
     word = _command_word(stage)
-    return not _SUBST.search(stage) and (word in _READERS or (word == "ssh" and bool(_SSH_G.search(stage))))
+    return not _SUBST.search(stage) and (word in _READERS or (word == "ssh" and _ssh_prints_config(stage)))
 
 
 def _is_network(seg: str, cwd: str | None) -> bool:
@@ -688,7 +716,7 @@ def _network_segments(texts: list[str], cwd: str | None) -> list[str]:
 
 
 def _own_context(seg: str) -> bool:
-    return all(_command_word(st) in _READERS | _LOGIN_TOOLS for st in _stages(seg))
+    return not _SENDER.search(seg) and all(_command_word(st) in _READERS | _LOGIN_TOOLS for st in _stages(seg))
 
 
 def _cut_own_login(text: str, own_hosts: list[str]) -> str:
