@@ -88,8 +88,39 @@ def test_missing_hard_links(home, monkeypatch):
     def unsupported(*args):
         raise OSError("no hard links")
     monkeypatch.setattr(codex.os, "link", unsupported)
-    assert codex.main([]) == 0
+    home.mkdir()
+    path, _, updated = codex.plan(home)
+    codex._create_posix(home / "tmp", path, updated)
     assert codex.main(["--check"]) == 0
+    with pytest.raises(FileExistsError):
+        codex._create_posix(home / "tmp", path, b"")
+    assert path.read_bytes() == updated
+
+
+def test_relative_launcher():
+    with pytest.raises(ValueError):
+        codex._upgrade("python -I run_hook.py --codex")
+
+
+def test_full_disk(home, monkeypatch):
+    class Full:
+        def __init__(self, fd, mode):
+            self.fd = fd
+
+        def __enter__(self):
+            return self
+
+        def write(self, data):
+            raise OSError("disk full")
+
+        def __exit__(self, *args):
+            codex.os.close(self.fd)
+
+    home.mkdir()
+    monkeypatch.setattr(codex.os, "fdopen", Full)
+    with pytest.raises(OSError, match="disk full"):
+        codex._create_posix(home / "missing", home / "config.toml", b"test")
+    assert not (home / "config.toml").exists()
 
 
 def test_failed_replace(home, monkeypatch, capsys):

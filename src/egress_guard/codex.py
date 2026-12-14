@@ -42,11 +42,12 @@ def _commands(config):
                 yield group, entry
 
 
-def _executable(name):
+def _executable(name, *, absolute=False):
     # Accept only a bare executable or an absolute path, optionally quoted.
     prefix = r"(?:[A-Za-z]:)?[/\\]"
-    return (rf"""(?:{name}|{prefix}[^\s'"]*[/\\]{name}|"{prefix}[^"]*[/\\]{name}"|"""
-            rf"""'{prefix}[^']*[/\\]{name}')""")
+    bare = "" if absolute else name + "|"
+    return (rf"""(?:{bare}{prefix}(?:[^\s'"]*[/\\])?{name}|"{prefix}(?:[^"]*[/\\])?{name}"|"""
+            rf"""'{prefix}(?:[^']*[/\\])?{name}')""")
 
 
 def _upgrade(cmd):
@@ -55,11 +56,11 @@ def _upgrade(cmd):
         raise ValueError("Review this custom hook manually")
     hook = _executable(r"whoami-guard-hook(?:\.exe)?")
     python = _executable(r"python(?:3(?:\.\d+)?)?(?:\.exe)?")
-    launcher = _executable(r"run_hook\.py")
+    launcher = _executable(r"run_hook\.py", absolute=True)
     uvx = r"uvx --from whoami-guard(?:==\d+(?:\.\d+)*)? whoami-guard-hook"
     if not re.fullmatch(rf"(?:{hook}|{uvx}|{python} -I (?:-m egress_guard\.hook|{launcher}))(?: --codex)?", cmd):
         raise ValueError("Custom hook command. Add --codex manually and review it in /hooks")
-    if "whoami-guard==" in cmd or "run_hook.py" in cmd:
+    if "whoami-guard==" in cmd or "/" in cmd or "\\" in cmd:
         print("Version note: pinned packages and local launchers retain their own code. Upgrade separately.")
     return cmd if cmd.endswith(" --codex") else cmd + " --codex"
 
@@ -121,6 +122,24 @@ def plan(home):
     return path, raw, updated
 
 
+def _create_posix(tmp, path, updated):
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        raise
+    except OSError:
+        # Some filesystems support exclusive creation but lack hard links.
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        created = os.fstat(fd)
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(updated)
+        except OSError:
+            if os.path.samestat(created, path.lstat()):
+                path.unlink()
+            raise
+
+
 def _write(path, raw, updated):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
@@ -133,14 +152,7 @@ def _write(path, raw, updated):
             if os.name == "nt":
                 os.rename(tmp, path)  # Windows rename never replaces an existing destination.
             else:
-                try:
-                    os.link(tmp, path)
-                except FileExistsError:
-                    raise
-                except OSError:
-                    # Filesystems without hard links still support exclusive creation.
-                    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
-                        file.write(updated)
+                _create_posix(tmp, path, updated)
         else:
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".bak",
                                              delete=False) as backup:
