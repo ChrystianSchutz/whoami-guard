@@ -11,7 +11,8 @@ from pathlib import Path
 
 COMMAND = "whoami-guard-hook --codex"
 MATCHER = "^(Bash|exec_command|shell|apply_patch|mcp__.*)$"
-NOTICE = "Review and trust the command in /hooks, then restart Codex. This check cannot verify trust."
+NOTICE = ("WARNING: Codex skips new or changed hooks until you trust them in /hooks. "
+          "Review the command there and restart Codex. Registration alone cannot verify active protection.")
 ENTRY = {"matcher": MATCHER, "hooks": [{"type": "command", "command": COMMAND}]}
 
 
@@ -41,16 +42,25 @@ def _commands(config):
                 yield group, entry
 
 
+def _executable(name):
+    # Accept only a bare executable or an absolute path, optionally quoted.
+    prefix = r"(?:[A-Za-z]:)?[/\\]"
+    return (rf"""(?:{name}|{prefix}[^\s'"]*[/\\]{name}|"{prefix}[^"]*[/\\]{name}"|"""
+            rf"""'{prefix}[^']*[/\\]{name}')""")
+
+
 def _upgrade(cmd):
     # Only migrate simple documented commands. Never execute configuration text.
     if re.search(r"[;&|<>$\x60\r\n]", cmd):
         raise ValueError("Review this custom hook manually")
-    if not re.fullmatch(
-        r'(?:whoami-guard-hook(?:\.exe)?|uvx --from whoami-guard(?:==[\d.]+)? whoami-guard-hook'
-        r'|python(?:3(?:\.\d+)?)?(?:\.exe)? -I (?:-m egress_guard\.hook|"[^"]*[/\\]run_hook\.py"'
-        r"|'[^']*[/\\]run_hook\.py'|[^\s]+[/\\]run_hook\.py))(?: --codex)?", cmd
-    ):
+    hook = _executable(r"whoami-guard-hook(?:\.exe)?")
+    python = _executable(r"python(?:3(?:\.\d+)?)?(?:\.exe)?")
+    launcher = _executable(r"run_hook\.py")
+    uvx = r"uvx --from whoami-guard(?:==\d+(?:\.\d+)*)? whoami-guard-hook"
+    if not re.fullmatch(rf"(?:{hook}|{uvx}|{python} -I (?:-m egress_guard\.hook|{launcher}))(?: --codex)?", cmd):
         raise ValueError("Custom hook command. Add --codex manually and review it in /hooks")
+    if "whoami-guard==" in cmd or "run_hook.py" in cmd:
+        print("Version note: pinned packages and local launchers retain their own code. Upgrade separately.")
     return cmd if cmd.endswith(" --codex") else cmd + " --codex"
 
 
@@ -120,13 +130,27 @@ def _write(path, raw, updated):
         if path.is_symlink() or (path.read_bytes() if path.exists() else None) != raw:
             raise ValueError("Configuration changed, run again")
         if raw is None:
-            os.link(tmp, path)
+            if os.name == "nt":
+                os.rename(tmp, path)  # Windows rename never replaces an existing destination.
+            else:
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    # Filesystems without hard links still support exclusive creation.
+                    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
+                        file.write(updated)
         else:
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".bak",
                                              delete=False) as backup:
                 backup.write(raw)
+            try:
+                os.replace(tmp, path)
+            except OSError:
+                Path(backup.name).unlink(missing_ok=True)
+                raise
             print(f"Backup: {backup.name}")
-            os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -140,6 +164,7 @@ def main(argv=None):
         if not home.is_absolute():
             raise ValueError("CODEX_HOME must be absolute")
         change = plan(home)
+        print(NOTICE, flush=True)
         if change and args.check:
             print("Missing or outdated registration. Run whoami-guard-codex, then open /hooks.")
             return 1
@@ -148,7 +173,6 @@ def main(argv=None):
             print(f"Updated {change[0]}")
         else:
             print("Codex PreToolUse registration includes --codex.")
-        print(NOTICE)
         return 0
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         print(f"Cannot configure Codex: {exc}", file=sys.stderr)

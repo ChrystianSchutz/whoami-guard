@@ -30,6 +30,8 @@ def test_new_and_idempotent(home, capsys):
 
 @pytest.mark.parametrize("cmd", [
     "whoami-guard-hook", "uvx --from whoami-guard==0.2.4 whoami-guard-hook",
+    "/opt/bin/whoami-guard-hook", r'"C:\Program Files\Guard\whoami-guard-hook.exe"',
+    r'"C:\Program Files\Python\python.exe" -I "C:\Tools\run_hook.py"',
     r'python -I "C:\Users\Test User\.egress-guard\run_hook.py"', "python3 -I -m egress_guard.hook",
 ])
 def test_migrate(home, cmd):
@@ -80,6 +82,40 @@ def test_conflicting_edit(home):
     with pytest.raises(ValueError):
         codex._write(*change)
     assert path.read_text() == "# edited"
+
+
+def test_missing_hard_links(home, monkeypatch):
+    def unsupported(*args):
+        raise OSError("no hard links")
+    monkeypatch.setattr(codex.os, "link", unsupported)
+    assert codex.main([]) == 0
+    assert codex.main(["--check"]) == 0
+
+
+def test_failed_replace(home, monkeypatch, capsys):
+    home.mkdir()
+    file = home / "config.toml"
+    file.write_bytes(b"# original")
+
+    def locked(*args):
+        raise PermissionError("locked")
+    monkeypatch.setattr(codex.os, "replace", locked)
+    assert codex.main([]) == 2
+    assert list(home.iterdir()) == [file]
+    assert file.read_bytes() == b"# original"
+    assert "Backup:" not in capsys.readouterr().out
+
+
+def test_check_warns_before_migration(home, capsys):
+    home.mkdir()
+    raw = codex.plan(home)[2].replace(b"whoami-guard-hook --codex", b"uvx --from whoami-guard==0.2.4 whoami-guard-hook")
+    (home / "config.toml").write_bytes(raw)
+    assert codex.main(["--check"]) == 1
+    out = capsys.readouterr().out
+    assert "Codex skips" in out and "Upgrade separately" in out
+    assert codex.main([]) == 0
+    written = capsys.readouterr().out
+    assert written.index("Codex skips") < written.index("Updated")
 
 
 @pytest.mark.parametrize("tool", ["Bash", "exec_command", "shell", "apply_patch", "mcp__test__post"])

@@ -113,7 +113,8 @@ could post a fake PostToolUse to the port); keep a command hook for PostToolUse 
 
 ### Codex
 
-Run these commands in your own terminal after installation. Existing uv users can upgrade with
+**Codex skips new or changed commands until you trust them in `/hooks`.** Plan to do this immediately
+after installation or repair. Run these commands in your own terminal. Existing uv users can upgrade with
 `uv tool upgrade whoami-guard`. Make sure Codex can find `whoami-guard-hook` on its PATH.
 
 ```sh

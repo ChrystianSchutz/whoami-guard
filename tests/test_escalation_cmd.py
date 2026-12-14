@@ -103,6 +103,10 @@ def test_codex_does_not_suggest_disabling_protection(tmp_path, monkeypatch):
     nav = _nav(["one.example"])
     nav["session_id"] = "abcdefgh1234-full-id"
     assert "--host one.example --session abcdefgh1234-full-id" in _reason(nav)
+    from egress_guard import allow
+    monkeypatch.setattr(allow, "HOME", tmp_path)
+    assert allow.main(shlex.split(_bash_cmd(_reason(nav)))[2:]) == 0
+    assert hook.decide(nav, ID, False) == {}
 
 
 def test_own_address_is_not_offered_an_email_exception(tmp_path, monkeypatch):
