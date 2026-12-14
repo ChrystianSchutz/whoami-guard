@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 (2026-12-14)
+
+- Run `whoami-guard-codex` to install or repair your Codex PreToolUse hook.
+  Check registration with `whoami-guard-codex --check`. Review the command in `/hooks` and restart Codex.
+- Codex events with a turn ID now get a block wherever Claude Code would ask for confirmation,
+  even on older registrations without `--codex`.
+- Codex host approvals now use the full session ID. When a host approval cannot help, the hook
+  stops suggesting that you disable protection for the whole session.
+
 ## 0.2.4 (2026-11-24)
 
 **No AI co-author in your commits.** A shell `git commit` (also `--amend`, `commit-tree`, `tag`, `merge`, `am`,

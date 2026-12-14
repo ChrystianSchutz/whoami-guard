@@ -54,12 +54,12 @@ because they cannot tell your address from anyone else's.
 curl -LsSf https://astral.sh/uv/install.sh | sh                                    # macOS / Linux
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"  # Windows
 
-# 2. install whoami-guard as a tool (puts whoami-guard-hook, -shim and -allow on your PATH)
+# 2. install the hook, Codex installer, shim and approval commands on your PATH
 uv tool install whoami-guard
 uv tool update-shell   # only if the commands are not found in a new terminal
 ```
 
-No install at all: point the hook at `uvx --from whoami-guard==0.2.4 whoami-guard-hook` (for Codex add
+No install at all: point the hook at `uvx --from whoami-guard==0.3.0 whoami-guard-hook` (for Codex add
 `--codex` at the end). uv downloads and caches it on first use; pinning the version keeps the hook from changing
 under you. Approve a one-off exception the same way: `uvx --from whoami-guard whoami-guard-allow --host example.com`.
 
@@ -111,7 +111,29 @@ For lower latency there is a resident HTTP mode (`whoami-guard-hook --serve 127.
 process start); point a Claude Code HTTP hook at it. The HTTP mode has no approval memory (any local process
 could post a fake PostToolUse to the port); keep a command hook for PostToolUse if you want it.
 
-### Codex (`~/.codex/config.toml`)
+### Codex
+
+Run these commands in your own terminal after installation. Existing uv users can upgrade with
+`uv tool upgrade whoami-guard`. Make sure Codex can find `whoami-guard-hook` on its PATH.
+
+```sh
+whoami-guard-codex
+whoami-guard-codex --check
+```
+
+**Open `/hooks` in Codex, review the command and trust it.** Restart existing sessions.
+Codex skips changed hooks until you trust them again. The installer never approves a hook for you.
+
+The installer adds a PreToolUse command to your user configuration or adds a missing `--codex` to a
+recognized command. It checks both `config.toml` and `hooks.json` in `$CODEX_HOME` (default `~/.codex`).
+Existing files get a private backup beside the original. Keep backups private, as they include your settings.
+Running the installer twice leaves a correct entry alone. Pinned versions and local launchers stay pinned.
+
+`--check` reads registration only. Exit 0 means the command is configured, 1 means installation or
+migration is needed, and 2 means manual review is needed. Verify trust, enabled state, executable
+availability and project or plugin duplicates in Codex separately.
+
+Prefer to configure it yourself? Use this entry in `config.toml` once.
 
 ```toml
 [[hooks.PreToolUse]]
@@ -121,7 +143,10 @@ type = "command"
 command = "whoami-guard-hook --codex"   # Codex has no "ask": questions become blocks
 ```
 
-Codex asks you to review and trust the hook once.
+Codex reports an unsupported `ask` decision as a hook failure and continues the call.
+The flag converts questions to blocks. Current Codex events also carry a top-level `turn_id`,
+so the hook recognizes them even if an old command is missing the flag.
+See the [Codex hook reference](https://developers.openai.com/codex/hooks/).
 
 ### curl/wget shim (any agent, scripts the agent wrote)
 
@@ -189,13 +214,14 @@ The shim also reads request bodies and headers given as files (`-d @body.json`, 
     `git -c user.email`, `email=` / `contact=` parameters. Sites such as SEC EDGAR ask for a contact in the
     User-Agent and an agent fills it with the address it knows: yours.
 - `first_alone` (default `false`): also ask about your first name on its own (useful for a rare first name).
-- **Escalation, without any server:** every block or question tells the agent to stop, tell you what it wants to
-  send, where and why, and hand you the exact command that approves it for this session only, for example
+- **Local approvals.** When a scoped exception is available, the hook tells the agent to explain what it wants to
+  send and give you the command to approve it for this session, for example
   `! /usr/bin/python3 /home/you/.local/share/uv/tools/whoami-guard/lib/python3.12/site-packages/egress_guard/allow.py
   --host data.sec.gov --session 3f2a9c1e`. It names the Python and package that run the hook with full paths, so it
   runs as is whatever your PATH is (POSIX-quoted for bash/zsh and Claude Code's `!`; on Windows a PowerShell form
   follows). It picks the exception that unblocks that call: `--host` for the sites in it, `--email` for someone
-  else's address in a contact field, otherwise `1 --ask`, and `1 --off` under Codex, which has no questions.
+  else's address in a contact field, otherwise `1 --ask` in Claude Code. In Codex, if a host exception
+  would still block the request, the hook asks the agent to stop and leave the action to you.
 - **Session exceptions** (`whoami-guard-allow`, run by you inside the agent session with the `!` prefix, which Claude
   Code runs outside the hooks): `--email ADDR` / `--host HOST` add to the allow lists for this session only;
   no list means questions instead of blocks; `--off` turns checks off; a number sets the hours (default 2);
@@ -311,7 +337,7 @@ python -I bench/heldout.py <tag>
   author = {Schutz, Chrystian},
   title  = {whoami-guard: an identity-aware egress hook for coding agents},
   year   = {2026},
-  version = {0.2.4},
+  version = {0.3.0},
   url    = {https://github.com/ChrystianSchutz/whoami-guard}
 }
 ```

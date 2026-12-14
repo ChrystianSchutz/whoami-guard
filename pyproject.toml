@@ -3,10 +3,8 @@ requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
-# The PyPI name "whoami-guard" belongs to an unrelated project (checked 2026-10-29), so the distribution name here
-# is a placeholder until a PyPI name is chosen. The import name stays `egress_guard`.
 name = "whoami-guard"
-version = "0.2.4"
+version = "0.3.0"
 description = "PreToolUse hook for Claude Code and Codex that stops coding agents from sending your own e-mail or name to outside services."
 readme = "README.md"
 license = "MIT"
@@ -28,6 +26,7 @@ Source = "https://github.com/ChrystianSchutz/whoami-guard"
 Changelog = "https://github.com/ChrystianSchutz/whoami-guard/blob/main/CHANGELOG.md"
 
 [project.scripts]
+whoami-guard-codex = "egress_guard.codex:main"
 whoami-guard-hook = "egress_guard.hook:main"
 whoami-guard-shim = "egress_guard.shim:main"
 whoami-guard-allow = "egress_guard.allow:main"

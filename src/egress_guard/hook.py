@@ -157,7 +157,7 @@ SELF_REASON = ("whoami-guard blocked this control operation. A conversational ye
 # Running the hook itself is a control too (0.2.4): an event piped into it by the agent could fake a PostToolUse and
 # record an approval the user never gave.
 _CTRL = re.compile(r"whoami-guard-allow|egress_guard[./\\]allow|\.egress-guard|run_hook\.py|whoami-guard-hook|"
-                   r"egress_guard[./\\]hook|egress_guard\s+import\s+hook|"
+                   r"whoami-guard-codex|egress_guard[./\\](?:hook|codex)|egress_guard\s+import\s+(?:hook|codex)|"
                    r"\.claude[/\\]+settings(?:\.local)?\.json|\.codex[/\\]+(?:config\.toml|hooks\.json)", re.I)
 _ASSIGN = re.compile(r"(?:^|[\s;&|(]|\$env:)EGRESS_GUARD_\w+\s*=|\b(?:setx|set)\s+EGRESS_GUARD_\w+", re.I)
 # a write INTO a control file: redirect or tee target, PowerShell writers (sed: _sed_touches; perl is no reader)
@@ -654,12 +654,17 @@ def _approved(data: dict | None, sid: str, ask_mode: bool, epoch: str) -> set[st
     return keys
 
 
+def _is_codex(event: dict) -> bool:
+    """Codex adds turn_id even to Bash and MCP events shared with Claude Code."""
+    return (CODEX or os.environ.get("EGRESS_GUARD_AGENT", "").strip().lower() == "codex"
+            or "turn_id" in event or event.get("tool_name") in ("exec_command", "apply_patch", "shell"))
+
+
 def remember(event: dict) -> dict:
     """PostToolUse: the call ran, so if this session's hook asked about exactly this call (same tool_use_id, same
     content), the user said yes: remember its findings for the same destinations. Never blocks, never prints."""
     sid = str(event.get("session_id") or "")
-    codex = CODEX or os.environ.get("EGRESS_GUARD_AGENT", "").strip().lower() == "codex"
-    if not sid or codex or str(event.get("permission_mode") or "") in _NO_MEMORY_MODES:
+    if not sid or _is_codex(event) or str(event.get("permission_mode") or "") in _NO_MEMORY_MODES:
         return {}
     data = _load_approvals()
     rows = data["pending"].get(sid) if data else None
@@ -744,9 +749,7 @@ def _allow_cmd(args: list[str]) -> str:
 
 
 def _owner_handoff(event: dict) -> str:
-    codex = (CODEX or os.environ.get("EGRESS_GUARD_AGENT", "").strip().lower() == "codex"
-             or str(event.get("tool_name") or "") in {"exec_command", "apply_patch", "shell"})
-    if not codex:
+    if not _is_codex(event):
         return " Please paste the exception command above for the user to run with !."
     return (" CODEX — NEXT RESPONSE, BEFORE ANY MORE TOOLS: briefly name the blocked operation in the user's "
             "language, then paste the exact ! command above in a code block and tell the user to paste and run it. "
@@ -791,7 +794,7 @@ def _escalation(ident: Identity, event: dict, kinds: list[str], strict: bool = F
     if ident.allow_emails:
         out += (" Addresses the user approved for agents (use one of them instead): "
                 + ", ".join(ident.allow_emails[:5]) + ".")
-    codex = CODEX or os.environ.get("EGRESS_GUARD_AGENT", "").strip().lower() == "codex"
+    codex = _is_codex(event)
     hosts = _hosts(event, ident.allow_hosts)
     # The exception that really lets this call through: --host only when the scanner then passes the call (or asks,
     # outside Codex); --email covers only someone else's address in a contact field (the user's own address and name
@@ -801,12 +804,13 @@ def _escalation(ident: Identity, event: dict, kinds: list[str], strict: bool = F
     elif _host_helps(ident, event, hosts, strict, codex):
         args, what = [x for h in hosts for x in ("--host", h)], "allows these sites"
     elif codex:
-        args, what = ["1", "--off"], "turns the checks off for one hour"
+        return out + (" No scoped host exception would allow this call in Codex. Stop and explain what data "
+                      "would be sent and why. Leave the decision and any manual action to the user.")
     else:
         args, what = ["1", "--ask"], "turns blocks into questions for one hour"
     sid = str(event.get("session_id") or "")
     if sid:  # bind the approval to the session that asked, not to whichever session logged last (Sol review r2)
-        args += ["--session", sid[:12]]
+        args += ["--session", sid if codex else sid[:12]]
         where = "in this session only"
     else:  # without an id the command would pick the newest logged session, maybe another one (Sol review r3)
         args += ["--session", "ID"]  # no <id>: bash reads `<id` as a redirect
@@ -887,7 +891,7 @@ def decide(event: dict, ident: Identity, strict: bool) -> dict:
     found = scan_tool_call(event.get("tool_name", ""), event.get("tool_input", {}), ident, strict,
                            cwd=event.get("cwd"))
     mode = str(rec.get("mode") or "") or os.environ.get("EGRESS_GUARD_MODE", "").strip().lower()
-    codex = CODEX or os.environ.get("EGRESS_GUARD_AGENT", "").strip().lower() == "codex"
+    codex = _is_codex(event)
     approved, memo, data, epoch = 0, [], None, ""
     if found and sid and mode != "off" and not codex:
         epoch = _epoch()  # once per decision; the pending note keeps this one (a --clear meanwhile revokes it)

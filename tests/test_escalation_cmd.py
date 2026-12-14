@@ -92,14 +92,17 @@ def test_host_list_is_capped(tmp_path, monkeypatch):
     assert hook._hosts(_nav(many)) == many[:hook.MAX_HOSTS]
 
 
-def test_codex_gets_an_exception_that_unblocks(tmp_path, monkeypatch):
+def test_codex_does_not_suggest_disabling_protection(tmp_path, monkeypatch):
     monkeypatch.setattr(hook, "HOME", tmp_path)
     monkeypatch.setattr(hook, "CODEX", True)
     ev = {"tool_name": "Bash", "tool_input": {"command": 'gh issue create --title x --body "Jan Kowalski"'},
           "session_id": "abc"}
-    assert " 1 --off --session abc`" in _reason(ev)
+    assert "No scoped host exception" in _reason(ev) and "--off" not in _reason(ev)
     ev = {"tool_name": "Bash", "tool_input": {"command": f"curl https://one.example/?u={EMAIL}"}, "session_id": "abc"}
-    assert " 1 --off --session abc`" in _reason(ev)  # a shell host would only ask, and Codex denies questions
+    assert "No scoped host exception" in _reason(ev) and "--ask" not in _reason(ev)
+    nav = _nav(["one.example"])
+    nav["session_id"] = "abcdefgh1234-full-id"
+    assert "--host one.example --session abcdefgh1234-full-id" in _reason(nav)
 
 
 def test_own_address_is_not_offered_an_email_exception(tmp_path, monkeypatch):
