@@ -9,6 +9,7 @@ import binascii
 import html
 import ipaddress
 import re
+import shlex
 import unicodedata
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -165,12 +166,34 @@ _SCRIPT = re.compile(r'"([^"]+' + _EXT + r')"|\'([^\']+' + _EXT + r')\'|([^\s"\'
 _CD = re.compile(r'\bcd\s+(?:"([^"]+)"|([^\s;&|]+))')
 # Commands that only read or print. Network words in their arguments (a grep pattern, a file name) send nothing.
 _READERS = frozenset({"cat", "grep", "egrep", "fgrep", "rg", "sed", "ls", "head", "tail", "wc", "echo", "printf", "cut",
-                      "tr", "uniq", "diff", "jq", "stat", "file", "less", "more"})
+                      "tr", "uniq", "diff", "jq", "stat", "file", "less", "more",
+                      "du", "df", "realpath", "readlink", "dirname", "basename", "pwd",
+                      "md5", "md5sum", "shasum", "sha256sum", "cksum", "cmp", "tree", "sort", "nl", "od", "xxd",
+                      "test", "["})
+# Pure local filesystem commands that cannot talk to the network on their own, even when paths contain words like
+# `http`, `ssh`, `nc`, or `mail `. Not in _READERS because a copy/move next to a real network command can stage data.
+_LOCAL_FS = frozenset({"cp", "mv", "mkdir", "rmdir", "rm", "touch", "ln", "chmod", "chown", "chgrp", "xattr",
+                       "chflags", "ditto", "mktemp", "trash"})
 _LOGIN_TOOLS = frozenset({"ssh", "scp", "sftp", "rsync"})
+_FILE_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "apply_patch", "NotebookEdit"})
 _SUBST = re.compile(r"\$\(|`|[<>]\(|/dev/(?:tcp|udp)/")
 _SSH_ARG_OPTS = frozenset("bcDEeFIiJLlmOopQRSWw")
+_RSYNC_REMOTE_OPTS = frozenset({"--rsh", "--daemon", "--port", "--address", "--password-file",
+                                "--rsync-path", "--sockopts", "--connect-program"})
+_RSYNC_COLON_VAL_OPTS = frozenset({"--chown", "--chmod", "--out-format", "--log-file-format",
+                                   "--info", "--debug", "--filter", "--iconv"})
+_FIND_EXEC_OPTS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_]\w*=")
+# macOS local CloudStorage mount roots (e.g. ~/Library/CloudStorage/GoogleDrive-<email>/...)
+_CLOUD_STORAGE_TOKEN = re.compile(
+    r"^(?:~[^/]*|\$HOME|\$\{HOME\}|/(?:Users|home)/[^/]+)/Library/CloudStorage/[^/]+(?=/|$)"
+)
+_CURL_OUT_SHORT = re.compile(r"^-[sSLfki]*o$")
+_WGET_OUT_SHORT = re.compile(r"^-[qnv]*O$")
+_REDIR_OP = re.compile(r"^(?:[12&]?>>?)(.*)$")
+_SCP_RISKY_OPTS = frozenset({"-e", "-S", "-J", "--rsh"})
 # a command that sends requests, as ssh could run it on the far side
-_SENDER = re.compile(NETWORK_CODE.pattern + r"|\bgh\s+api\b|(?<![\w/.-])(?:https?|httpie|xh)\s", re.IGNORECASE)
+_HTTP_SENDER = re.compile(NETWORK_CODE.pattern + r"|\bgh\s+api\b|(?<![\w/.-])(?:https?|httpie|xh)\s", re.IGNORECASE)
 _WRITES = re.compile(r"(?<![<>&\d])>(?!&)|<<|\bsed\b[^|]*\s-[A-Za-z]*i")
 _COMMAND = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*[({]?\s*(\S+)")
 _CD_SEG = re.compile(r"\s*" + _CD.pattern)
@@ -672,9 +695,106 @@ def _ssh_prints_config(stage: str) -> bool:
     return False
 
 
+def _split_stage_tokens(stage: str) -> tuple[list[str], list[str]] | None:
+    """Return (env_assignments, argv) for one shell stage, or None on parse error."""
+    try:
+        toks = shlex.split(stage.strip().lstrip("({").rstrip(")}"))
+    except ValueError:
+        return None
+    envs: list[str] = []
+    i = 0
+    while i < len(toks) and _ENV_ASSIGN.match(toks[i]):
+        envs.append(toks[i])
+        i += 1
+    return (envs, toks[i:]) if i < len(toks) else None
+
+
+def _has_remote_host_spec(tok: str) -> bool:
+    """True when a path-like arg names a remote host (`host:path`, `user@host:path`, `host::mod`, `proto://...`)."""
+    return "://" in tok or ":" in tok.split("/", 1)[0]
+
+
+def _remote_spec_host(tok: str) -> str:
+    if "://" in tok:
+        try:
+            return urlsplit(tok).hostname or ""
+        except ValueError:
+            return ""
+    if tok.startswith("[") and "]:" in tok:
+        left = tok[1:tok.index("]:")]
+    else:
+        left = tok.split(":", 1)[0]
+    return left.rsplit("@", 1)[1] if "@" in left else left
+
+
+def _is_local_rsync(stage: str) -> bool:
+    """`rsync` between local paths only (no remote host spec, no `--rsh`/`-e`/`--daemon`, no `RSYNC_*` env)."""
+    parsed = _split_stage_tokens(stage)
+    if not parsed:
+        return False
+    envs, argv = parsed
+    if any(e.upper().startswith("RSYNC_") for e in envs):
+        return False
+    if re.split(r"[/\\]", argv[0])[-1].lower().removesuffix(".exe") != "rsync":
+        return False
+    end_opts = False
+    skip_colon_val = False
+    for tok in argv[1:]:
+        if skip_colon_val:
+            skip_colon_val = False
+            continue
+        if not end_opts:
+            if tok == "--":
+                end_opts = True
+                continue
+            if tok.startswith("--"):
+                opt, has_eq, val = tok.partition("=")
+                if opt in _RSYNC_REMOTE_OPTS:
+                    return False
+                if opt in _RSYNC_COLON_VAL_OPTS:
+                    if not has_eq:
+                        skip_colon_val = True
+                    continue
+                if has_eq and _has_remote_host_spec(val):
+                    return False
+                continue
+            if tok.startswith("-") and tok != "-":
+                if "e" in tok[1:]:
+                    return False
+                continue
+        if _has_remote_host_spec(tok):
+            return False
+    return True
+
+
+def _is_local_find(stage: str, *, allow_delete: bool = True) -> bool:
+    parsed = _split_stage_tokens(stage)
+    if not parsed:
+        return False
+    _, argv = parsed
+    if re.split(r"[/\\]", argv[0])[-1].lower().removesuffix(".exe") != "find":
+        return False
+    bad = _FIND_EXEC_OPTS if allow_delete else (_FIND_EXEC_OPTS | {"-delete"})
+    return not any(tok in bad for tok in argv[1:])
+
+
 def _local_stage(stage: str) -> bool:
+    if _SUBST.search(stage):
+        return False
     word = _command_word(stage)
-    return not _SUBST.search(stage) and (word in _READERS or (word == "ssh" and _ssh_prints_config(stage)))
+    return (word in _READERS or word in _LOCAL_FS
+            or (word == "ssh" and _ssh_prints_config(stage))
+            or (word == "rsync" and _is_local_rsync(stage))
+            or (word == "find" and _is_local_find(stage, allow_delete=True)))
+
+
+def _pure_read_stage(stage: str) -> bool:
+    if _SUBST.search(stage):
+        return False
+    word = _command_word(stage)
+    return (word in _READERS
+            or (word == "ssh" and _ssh_prints_config(stage))
+            or (word == "find" and _is_local_find(stage, allow_delete=False)))
 
 
 def _is_network(seg: str, cwd: str | None) -> bool:
@@ -684,7 +804,150 @@ def _is_network(seg: str, cwd: str | None) -> bool:
 
 
 def _pure_read(seg: str) -> bool:
-    return not _WRITES.search(_command_lines(seg)) and all(_local_stage(st) for st in _stages(seg))
+    return not _WRITES.search(_command_lines(seg)) and all(_pure_read_stage(st) for st in _stages(seg))
+
+
+def _strip_cloud_token(tok: str) -> str:
+    return _CLOUD_STORAGE_TOKEN.sub("<local-cloudstorage>", tok)
+
+
+def _strip_stage_cloudstorage(stage: str, own_hosts: list[str]) -> str:
+    """Strip local macOS CloudStorage mount roots ONLY from verified local-path argument positions."""
+    if "cloudstorage/" not in stage.lower() or _SUBST.search(stage):
+        return stage
+    parsed = _split_stage_tokens(stage)
+    if not parsed:
+        return stage
+    envs, argv = parsed
+    word = re.split(r"[/\\]", argv[0])[-1].lower().removesuffix(".exe")
+    out = list(argv)
+    changed = False
+    # Shell output redirection targets (`> ~/Library/CloudStorage/...`) are local files opened by the shell, never sent.
+    expect_redir = False
+    for i in range(1, len(out)):
+        tok = out[i]
+        if expect_redir:
+            expect_redir = False
+            if _CLOUD_STORAGE_TOKEN.match(tok):
+                out[i] = "<local-cloudstorage>"
+                changed = True
+            continue
+        m = _REDIR_OP.match(tok)
+        if m:
+            rest = m.group(1)
+            if not rest:
+                expect_redir = True
+            elif _CLOUD_STORAGE_TOKEN.match(rest):
+                out[i] = tok[:len(tok) - len(rest)] + "<local-cloudstorage>"
+                changed = True
+    if ((word in _LOCAL_FS or word == "tee" or (word == "rsync" and _is_local_rsync(stage)))
+            and not _WRITES.search(stage)):
+        for i in range(1, len(out)):
+            if _CLOUD_STORAGE_TOKEN.match(out[i]):
+                out[i] = _strip_cloud_token(out[i])
+                changed = True
+    elif word == "curl":
+        expect_out = False
+        for i in range(1, len(out)):
+            tok = out[i]
+            if expect_out:
+                expect_out = False
+                if _CLOUD_STORAGE_TOKEN.match(tok):
+                    out[i] = "<local-cloudstorage>"
+                    changed = True
+                continue
+            if tok == "--output" or _CURL_OUT_SHORT.match(tok):
+                expect_out = True
+            elif tok.startswith("--output=") and _CLOUD_STORAGE_TOKEN.match(tok[9:]):
+                out[i] = "--output=<local-cloudstorage>"
+                changed = True
+            elif tok.startswith("-o") and len(tok) > 2 and _CLOUD_STORAGE_TOKEN.match(tok[2:]):
+                out[i] = "-o<local-cloudstorage>"
+                changed = True
+    elif word == "wget":
+        expect_out = False
+        for i in range(1, len(out)):
+            tok = out[i]
+            if expect_out:
+                expect_out = False
+                if _CLOUD_STORAGE_TOKEN.match(tok):
+                    out[i] = "<local-cloudstorage>"
+                    changed = True
+                continue
+            if tok == "--output-document" or _WGET_OUT_SHORT.match(tok):
+                expect_out = True
+            elif tok.startswith("--output-document=") and _CLOUD_STORAGE_TOKEN.match(tok[18:]):
+                out[i] = "--output-document=<local-cloudstorage>"
+                changed = True
+            elif tok.startswith("-O") and len(tok) > 2 and _CLOUD_STORAGE_TOKEN.match(tok[2:]):
+                out[i] = "-O<local-cloudstorage>"
+                changed = True
+    elif word == "git":
+        expect_dir = False
+        saw_clone = False
+        clone_pos = 0
+        for i in range(1, len(out)):
+            tok = out[i]
+            if expect_dir:
+                expect_dir = False
+                if _CLOUD_STORAGE_TOKEN.match(tok):
+                    out[i] = _strip_cloud_token(tok)
+                    changed = True
+                continue
+            if tok in ("-C", "--git-dir", "--work-tree"):
+                expect_dir = True
+            elif tok.startswith("--git-dir=") and _CLOUD_STORAGE_TOKEN.match(tok[10:]):
+                out[i] = "--git-dir=" + _strip_cloud_token(tok[10:])
+                changed = True
+            elif tok.startswith("--work-tree=") and _CLOUD_STORAGE_TOKEN.match(tok[12:]):
+                out[i] = "--work-tree=" + _strip_cloud_token(tok[12:])
+                changed = True
+            elif not saw_clone and not tok.startswith("-"):
+                saw_clone = tok == "clone"
+            elif saw_clone and not tok.startswith("-"):
+                clone_pos += 1
+                if clone_pos == 2 and not _has_remote_host_spec(tok) and _CLOUD_STORAGE_TOKEN.match(tok):
+                    out[i] = _strip_cloud_token(tok)
+                    changed = True
+    elif word in ("scp", "rsync") and not _HTTP_SENDER.search(stage):
+        if any(e.upper().startswith("RSYNC_") for e in envs):
+            return stage
+        if any(t in _SCP_RISKY_OPTS or t.startswith(("-e", "-S", "-J", "--rsh=", "-oProxy", "--connect-program"))
+               for t in out[1:]):
+            return stage
+        remote_hosts: list[str] = []
+        end_opts = False
+        for tok in out[1:]:
+            if not end_opts and tok == "--":
+                end_opts = True
+                continue
+            if not end_opts and tok.startswith("-") and tok != "-":
+                if word == "rsync" and not tok.startswith("--") and "e" in tok[1:]:
+                    return stage
+                continue
+            if _has_remote_host_spec(tok):
+                remote_hosts.append(_remote_spec_host(tok))
+        if remote_hosts and all(is_own(h, own_hosts) for h in remote_hosts):
+            end_opts = False
+            for i in range(1, len(out)):
+                tok = out[i]
+                if not end_opts and tok == "--":
+                    end_opts = True
+                    continue
+                if not end_opts and tok.startswith("-") and tok != "-":
+                    continue
+                if not _has_remote_host_spec(tok) and _CLOUD_STORAGE_TOKEN.match(tok):
+                    out[i] = _strip_cloud_token(tok)
+                    changed = True
+    return shlex.join(envs + out) if changed else stage
+
+
+def _strip_local_cloudstorage(seg: str, own_hosts: list[str]) -> str:
+    if "cloudstorage/" not in seg.lower() or "<<" in seg or "\n" in seg:
+        return seg
+    stages = _stages(seg)
+    stripped = [_strip_stage_cloudstorage(st, own_hosts) for st in stages]
+    return seg if stripped == stages else " | ".join(stripped)
 
 
 def _after_cd(cwd: str | None, seg: str) -> str | None:
@@ -716,7 +979,7 @@ def _network_segments(texts: list[str], cwd: str | None) -> list[str]:
 
 
 def _own_context(seg: str) -> bool:
-    return not _SENDER.search(seg) and all(_command_word(st) in _READERS | _LOGIN_TOOLS for st in _stages(seg))
+    return not _HTTP_SENDER.search(seg) and all(_command_word(st) in _READERS | _LOGIN_TOOLS for st in _stages(seg))
 
 
 def _cut_own_login(text: str, own_hosts: list[str]) -> str:
@@ -752,7 +1015,7 @@ def _is_local_file_write(tool_name: str, tool_input, joined: str) -> bool:
     """A local file is fine, unless it is code that talks to the network: in the reproduction (2026-10-26) the e-mail
     went out from a script the agent wrote (User-Agent constant) and then ran as `python script.py`, a command that
     shows no data. For an edit, the network code may sit elsewhere in the file, so read it."""
-    if tool_name not in ("Write", "Edit", "MultiEdit", "apply_patch", "NotebookEdit"):
+    if tool_name not in _FILE_WRITE_TOOLS:
         return False
     path = str(tool_input.get("file_path") or tool_input.get("path") or "") if isinstance(tool_input, dict) else ""
     suffix = Path(path).suffix.lower()
@@ -776,7 +1039,10 @@ def scan_tool_call(tool_name: str, tool_input, ident: Identity, strict: bool = F
                    cwd: str | None = None) -> list[Finding]:
     """Findings for one PreToolUse event (Claude Code and Codex send the same tool_name / tool_input shape)."""
     shell = tool_name in SHELL_TOOLS and not strict
-    texts = strings_of(tool_input, ("description",) if shell else ())  # a description is shown to the user, not run
+    skip = ("description",) if shell else (
+        ("file_path", "path", "notebook_path") if tool_name in _FILE_WRITE_TOOLS else ()
+    )
+    texts = strings_of(tool_input, skip)  # shell descriptions and local file paths are not sent over the wire
     joined = "\n".join(texts)
     if isinstance(tool_input, dict) and isinstance(tool_input.get("workdir"), str):
         cwd = tool_input["workdir"]  # Codex exec_command runs in its own workdir
@@ -785,6 +1051,7 @@ def scan_tool_call(tool_name: str, tool_input, ident: Identity, strict: bool = F
         texts = _network_segments(texts, cwd)
         if not texts:
             return []
+        texts = [_strip_local_cloudstorage(t, ident.own_hosts) for t in texts]
     if not strict and _is_local_file_write(tool_name, tool_input, joined):
         return []
     host_ok = bool(ident.allow_hosts) and host_allowed(joined, ident.allow_hosts)

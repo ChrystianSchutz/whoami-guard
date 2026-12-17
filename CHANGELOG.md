@@ -2,18 +2,24 @@
 
 ## Unreleased
 
-Fewer false alarms on a login name (fork `fix/username-context`):
-
-- A shell segment that only reads (`grep`, `rg`, `cat`, `sed`, `ls`, `ssh -G` ...) is not network, whatever its
-  arguments say: a grep pattern with `ssh` or `curl` in it, or a grep over a script that has network code, no longer
-  makes the line count as a request. A reader next to a real network command is not scanned either, a writer is.
-- The bare login name is allowed as `user@host` for `ssh`, `scp`, `sftp` and `rsync` when every host in the command
-  is the user's own (private, link-local, CGNAT, loopback, `localhost`, `*.local`, `*.ts.net`, `own_hosts` in
-  identity.json, `Host` aliases in `~/.ssh/config`), as a `User` line and as a `/Users/<name>` path. E-mail
-  addresses are unchanged.
-- A heredoc body stays with the command that reads it when a line is split, so quotes and words in it no longer
-  decide whether another command is network.
-- The `description` of a shell call is shown to the user, not run, and is not scanned.
+- Fewer false alarms on local commands and own hosts:
+  - A shell segment that only reads (`grep`, `rg`, `cat`, `sed`, `ls`, `ssh -G`, read-only `find`, ...) or performs
+    pure local filesystem ops (`cp`, `mv`, `mkdir`, `rm`, local-to-local `rsync`) is not network, whatever its
+    arguments say. A reader next to a real network command is dropped, while writers are kept.
+  - The bare login name is allowed as `user@host` for `ssh`, `scp`, `sftp` and `rsync` when every host in the command
+    is the user's own (private, link-local, CGNAT, loopback, `localhost`, `*.local`, `*.ts.net`, `own_hosts` in
+    identity.json, `Host` aliases in `~/.ssh/config`), as a `User` line and as a `/Users/<name>` path. E-mail
+    addresses are unchanged.
+  - Local macOS `Library/CloudStorage/<mount>` path arguments are exempt in verified local-path positions (`curl -o`,
+    `wget -O`, shell `>`/`>>` redirects, `tee`, `git -C`/`clone` local dir, own-host `scp`/`rsync`, and local fs ops
+    chained with network commands), while outbound URLs, headers, bodies and third-party remotes stay blocked.
+  - A heredoc body stays with the command that reads it when a line is split.
+  - The `description` of a shell call and the local `file_path` of file-write tools are not scanned.
+- Exact session allow commands and Antigravity (`agy`) session support:
+  - Block messages emit the full `--session <id>` (and exact matched contact e-mail for `contact-email` blocks) across
+    Claude Code, Codex, and Antigravity (`conversationId` / `ANTIGRAVITY_CONVERSATION_ID` / `AGY_CONVERSATION_ID`).
+  - `whoami-guard-allow` auto-detects the active session from environment variables, supports `--latest` and exact/prefix
+    matching across Antigravity session stores, and tail-reads `log.jsonl`.
 
 ## 0.3.0 (2026-12-14)
 
