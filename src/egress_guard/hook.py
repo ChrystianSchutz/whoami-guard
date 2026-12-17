@@ -63,9 +63,11 @@ def load_identity() -> tuple[Identity, bool]:
     f = HOME / "identity.json"
     if f.exists():
         cfg = json.loads(f.read_text(encoding="utf-8"))
+    raw_own = cfg.get("own_hosts", [])
+    own_hosts = [x for x in raw_own if isinstance(x, str)] if isinstance(raw_own, list) else []
     ident = Identity(emails=list(cfg.get("emails", [])), names=list(cfg.get("names", [])),
                      extra=list(cfg.get("extra", [])), allow_hosts=list(cfg.get("allow_hosts", [])),
-                     own_hosts=list(cfg.get("own_hosts", [])) + ssh_aliases(),
+                     own_hosts=own_hosts + ssh_aliases(),
                      ignore=list(cfg.get("ignore", [])), fuzzy=str(cfg.get("fuzzy", "ask")),
                      contact_fields=str(cfg.get("contact_fields", "ask")),
                      allow_emails=list(cfg.get("allow_emails", [])) + list(cfg.get("contact_alias", [])), first_alone=bool(cfg.get("first_alone", False)),
@@ -167,7 +169,8 @@ SELF_REASON = ("whoami-guard blocked this control operation. A conversational ye
 # record an approval the user never gave.
 _CTRL = re.compile(r"whoami-guard-allow|egress_guard[./\\]allow|\.egress-guard|run_hook\.py|whoami-guard-hook|"
                    r"whoami-guard-codex|egress_guard[./\\](?:hook|codex)|egress_guard\s+import\s+(?:hook|codex)|"
-                   r"\.claude[/\\]+settings(?:\.local)?\.json|\.codex[/\\]+(?:config\.toml|hooks\.json)", re.I)
+                   r"\.claude[/\\]+settings(?:\.local)?\.json|\.codex[/\\]+(?:config\.toml|hooks\.json)|"
+                   r"\.gemini[/\\]+(?:antigravity[^/\\]*|config)[/\\]+(?:settings|hooks)\.json", re.I)
 _ASSIGN = re.compile(r"(?:^|[\s;&|(]|\$env:)EGRESS_GUARD_\w+\s*=|\b(?:setx|set)\s+EGRESS_GUARD_\w+", re.I)
 # a write INTO a control file: redirect or tee target, PowerShell writers (sed: _sed_touches; perl is no reader)
 _WRITE = re.compile(r"(?:>>?|\btee\s+(?:-a\s+)?|Set-Content|Add-Content|Out-File)\s*(?:-\w+\s+)*[\"']?[^\s;&|]*(?:"
@@ -217,7 +220,8 @@ def _segments(cmd: str) -> list[str]:
 
 
 _MARK = re.compile(r"whoami-guard|egress_guard|egress-guard", re.I)
-_SETTINGS = re.compile(r"[/\\]\.claude[/\\]settings(?:\.local)?\.json$|[/\\]\.codex[/\\](?:config\.toml|hooks\.json)$",
+_SETTINGS = re.compile(r"[/\\]\.claude[/\\]settings(?:\.local)?\.json$|[/\\]\.codex[/\\](?:config\.toml|hooks\.json)$|"
+                       r"[/\\]\.gemini[/\\](?:antigravity[^/\\]*|config)[/\\](?:settings|hooks)\.json$",
                        re.I)
 
 
@@ -333,11 +337,15 @@ def _hook_entries(text: str, toml: bool = False):
         return None
     out = set()
     hooks = data.get("hooks") if isinstance(data, dict) else None
-    for event, groups in (hooks.items() if isinstance(hooks, dict) else []):
-        for g in groups if isinstance(groups, list) else [groups]:
-            spec = json.dumps(g, sort_keys=True)
-            if _MARK.search(spec):
-                out.add((event, spec))
+    tables = [("", hooks)] if isinstance(hooks, dict) else (
+        [(k, v) for k, v in data.items() if isinstance(v, dict)] if isinstance(data, dict) else []
+    )
+    for ns, tbl in tables:
+        for event, groups in tbl.items():
+            for g in groups if isinstance(groups, list) else [groups]:
+                spec = json.dumps(g, sort_keys=True)
+                if _MARK.search(spec):
+                    out.add((f"{ns}:{event}" if ns else event, spec))
     return out
 
 
@@ -421,7 +429,8 @@ def _touches_controls(event: dict) -> bool:
                 return True
         except (OSError, ValueError):
             return True
-        return _drops_hook(path, inp)
+        norm = os.path.abspath(os.path.expanduser(path))
+        return _drops_hook(norm, inp) or _drops_hook(str(p), inp)
     return False
 
 
@@ -725,24 +734,28 @@ def _ask_pending(event: dict, sid: str, data: dict | None, keys: list[tuple[str,
     _save_approvals(data)
 
 
-_HOST = re.compile(r"https?://(?:[^/\s'\"@]*@)?([A-Za-z0-9.-]+)", re.IGNORECASE)
+_HOST = re.compile(r"https?://(?:[^/\s'\"@]*@)?([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)", re.IGNORECASE)
 
 
 MAX_HOSTS = 12
 
 
-def event_session_id(event: dict, *, allow_env: bool = False) -> str:
-    """Session / conversation ID from the hook payload (Claude Code, Codex, Antigravity) or active env vars."""
+def env_session_id() -> str:
+    """Active session / conversation ID from harness environment variables."""
+    for key in SESSION_ENV_VARS:
+        v = os.environ.get(key, "").strip()
+        if v:
+            return v
+    return ""
+
+
+def event_session_id(event: dict) -> str:
+    """Session / conversation ID from the hook payload (Claude Code, Codex, Antigravity)."""
     if isinstance(event, dict):
         for key in ("session_id", "sessionId", "conversation_id", "conversationId"):
             v = event.get(key)
             if isinstance(v, str) and v.strip():
                 return v.strip()
-    if allow_env:
-        for key in SESSION_ENV_VARS:
-            v = os.environ.get(key, "").strip()
-            if v:
-                return v
     return ""
 
 
@@ -821,11 +834,12 @@ def _escalation(ident: Identity, event: dict, kinds: list[str], strict: bool = F
                 + ", ".join(ident.allow_emails[:5]) + ".")
     codex = _is_codex(event)
     hosts = _hosts(event, ident.allow_hosts)
-    contact_addrs = sorted({f.needle for f in (found or []) if f.kind.split("@")[0] == "contact-email" and f.needle})
     # The exception that really lets this call through: --host only when the scanner then passes the call (or asks,
     # outside Codex); --email covers only someone else's address in a contact field (the user's own address and name
     # have no allow list); Codex has no questions, so there only --off helps (Astra reviews r4, r5).
     if kinds and all(k.split("@")[0] == "contact-email" for k in kinds) and not codex:
+        contact_addrs = sorted({f.needle for f in (found or [])
+                                if f.kind.split("@")[0] == "contact-email" and f.needle and not f.needle.startswith("-")})
         args = [x for e in contact_addrs[:3] for x in ("--email", e)] or ["--email", "ADDRESS"]
         what = "allows that address"
     elif _host_helps(ident, event, hosts, strict, codex):
@@ -1031,7 +1045,7 @@ def main() -> int:
     try:
         event = json.loads(sys.stdin.read() or "{}")
         if isinstance(event, dict) and not event_session_id(event):
-            env_sid = event_session_id({}, allow_env=True)
+            env_sid = env_session_id()
             if env_sid:
                 event["session_id"] = env_sid
         if isinstance(event, dict) and event.get("hook_event_name") == "PostToolUse":

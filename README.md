@@ -180,7 +180,8 @@ The shim also reads request bodies and headers given as files (`-d @body.json`, 
 - `own_hosts`: extra machines of yours, as globs (`*.corp.example`) or networks (`198.51.100.0/24`). Your login name
   (`user@host`, a `User` line in an ssh config, `/Users/<name>/` paths) is allowed in `ssh`, `scp`, `sftp` and
   `rsync` commands when every host in the command is yours: loopback, private, link-local and CGNAT addresses,
-  `localhost`, `*.local`, `*.ts.net`, the `own_hosts` patterns and the `Host` aliases in `~/.ssh/config`. Your
+  `localhost`, `*.local`, `*.ts.net`, the `own_hosts` patterns and `Host` aliases in `~/.ssh/config` whose `HostName`
+  resolves to a built-in own host. Your
   e-mail address is blocked there as everywhere, and so is your name in a request to any other host.
 - `ignore`: strings cut out of a tool call (case-insensitive) before matching, for harmless text that contains your
   name, such as a project folder named after you (`cd ~/work/firstlast-blog && npm install`). Your identity elsewhere

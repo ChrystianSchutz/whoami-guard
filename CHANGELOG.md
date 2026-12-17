@@ -8,11 +8,11 @@
     arguments say. A reader next to a real network command is dropped, while writers are kept.
   - The bare login name is allowed as `user@host` for `ssh`, `scp`, `sftp` and `rsync` when every host in the command
     is the user's own (private, link-local, CGNAT, loopback, `localhost`, `*.local`, `*.ts.net`, `own_hosts` in
-    identity.json, `Host` aliases in `~/.ssh/config`), as a `User` line and as a `/Users/<name>` path. E-mail
+    identity.json, `Host` aliases in `~/.ssh/config` resolving to a built-in own host), as a `User` line and as a `/Users/<name>` path. E-mail
     addresses are unchanged.
   - Local macOS `Library/CloudStorage/<mount>` path arguments are exempt in verified local-path positions (`curl -o`,
-    `wget -O`, shell `>`/`>>` redirects, `tee`, `git -C`/`clone` local dir, own-host `scp`/`rsync`, and local fs ops
-    chained with network commands), while outbound URLs, headers, bodies and third-party remotes stay blocked.
+    `wget -O`, `git -C`/`--git-dir`/`--work-tree`, own-host `scp`/`rsync`, and non-piped local fs ops chained with
+    network commands), while outbound URLs, headers, bodies and third-party remotes stay blocked.
   - A heredoc body stays with the command that reads it when a line is split.
   - The `description` of a shell call and the local `file_path` of file-write tools are not scanned.
 - Exact session allow commands and Antigravity (`agy`) session support:
