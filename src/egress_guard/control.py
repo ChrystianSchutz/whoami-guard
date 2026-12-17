@@ -49,7 +49,7 @@ def consume(event, home):
     """Consume atomically before permitting the operation; errors always deny."""
     from egress_guard import allow, hook
 
-    sid = str(event.get("session_id") or "")
+    sid = hook.event_session_id(event)
     if not sid or not (home / FILE).exists():
         return False
     lock = allow._lock(home)

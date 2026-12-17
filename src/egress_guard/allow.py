@@ -1,24 +1,28 @@
 """whoami-guard-allow: exceptions for ONE agent session, granted by the user, for a limited time.
 
-Run it inside the agent session with the `!` prefix (Claude Code runs `!` commands as the user, outside the hooks):
+Run it inside the agent session with the `!` prefix (Claude Code / agy run `!` commands as the user, outside hooks):
 
     ! whoami-guard-allow                         # this session: questions instead of blocks, 2 hours
     ! whoami-guard-allow --email agent@corp.io   # this session: the agent may send this address, nothing else changes
     ! whoami-guard-allow --host sec.gov          # this session: your identity may go to sec.gov (shell: it asks)
     ! whoami-guard-allow 8 --email a@b.io --host sec.gov   # several at once, for 8 hours
     ! whoami-guard-allow 1 --off                 # this session: no checks at all for 1 hour
+    ! whoami-guard-allow --latest                # apply to the most recently active session
     ! whoami-guard-allow --list                  # running exceptions
     ! whoami-guard-allow --clear                 # end all exceptions and forget remembered approvals
 
-The block message gives the exact command with `--session <id>` for the session that asked. Without --session the
-command uses the session of the last tool call the hook saw, and refuses when several sessions were active in the
-last 10 minutes (it lists them). It prints the folder of the session it changed.
+The block message gives the exact command with `--session <id>` for the session that asked. Without `--session`, the
+command uses the active session from environment variables (`CLAUDE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`,
+`AGY_CONVERSATION_ID`, `CODEX_THREAD_ID`, `CODEX_SESSION_ID`), or falls back to the session of the last tool call the
+hook saw (refusing when several sessions were active in the last 10 minutes unless `--latest` is passed).
 The agent cannot run this itself: the hook denies tool calls that name this command or the whoami-guard folder.
 It also runs as a file, `python <package>/egress_guard/allow.py ...`, which is what block messages print: that works
 for every install type whatever the PATH is.
 """
 import json
 import math
+import os
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -26,13 +30,10 @@ from pathlib import Path
 if __package__ in (None, ""):  # run as a file: import the package this file belongs to, not this folder's modules
     sys.path[0] = str(Path(__file__).resolve().parent.parent)
 
-import os  # noqa: E402
-import secrets  # noqa: E402
-
-from egress_guard.hook import APPROVALS, EPOCH_BROKEN, EPOCH_KEY, HOME, _epoch  # noqa: E402
+from egress_guard.hook import APPROVALS, EPOCH_BROKEN, EPOCH_KEY, HOME, _epoch, env_session_id  # noqa: E402
 
 USAGE = ("usage: whoami-guard-allow [HOURS] [--email ADDR]... [--host HOST]... [--ask|--off] "
-         "[--session ID] [--list|--clear] | --control-once DIGEST --session ID")
+         "[--session ID|--latest] [--list|--clear] | --control-once DIGEST --session ID")
 
 
 def _until(v) -> float:
@@ -68,9 +69,22 @@ def _remembered() -> dict[str, int]:
         return {}
 
 
+_LOG_TAIL_BYTES = 2_000_000
+_LOG_TAIL_LINES = 5000
+
+
 def _log_lines() -> list[str]:
+    path = HOME / "log.jsonl"
     try:
-        return (HOME / "log.jsonl").read_text(encoding="utf-8").splitlines()[-5000:]
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > _LOG_TAIL_BYTES:
+                fh.seek(size - _LOG_TAIL_BYTES)
+                raw = fh.read()
+                _, _, raw = raw.partition(b"\n")
+            else:
+                raw = fh.read()
+        return raw.decode("utf-8", errors="replace").splitlines()[-_LOG_TAIL_LINES:]
     except OSError:
         return []
 
@@ -104,48 +118,193 @@ def _blocked_without_session(lines: list[str], since: float) -> bool:
     return False
 
 
-def _pick_session(prefix: str) -> tuple[str, str, str]:
+_AGY_APP_DIRS = ("antigravity-cli", "antigravity", "antigravity-ide")
+
+
+def _agy_roots() -> list[Path]:
+    """Antigravity / agy app-data directories (env override, default ~/.gemini, and ~/.agy-* profiles)."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(p: Path) -> None:
+        try:
+            resolved = p.expanduser()
+        except RuntimeError:
+            return
+        if resolved not in seen and resolved.is_dir():
+            seen.add(resolved)
+            roots.append(resolved)
+
+    app_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if app_dir:
+        add(Path(app_dir))
+    home = Path.home()
+    for name in _AGY_APP_DIRS:
+        add(home / ".gemini" / name)
+    try:
+        with os.scandir(home) as it:
+            for entry in it:
+                if entry.name.startswith(".agy-") and entry.is_dir(follow_symlinks=False):
+                    for name in _AGY_APP_DIRS:
+                        add(Path(entry.path) / ".gemini" / name)
+    except OSError:
+        pass
+    return roots
+
+
+def _agy_sessions() -> list[tuple[str, str, float]]:
+    """(conversation id, folder, mtime) from Antigravity / agy session stores, newest first."""
+    seen: dict[str, float] = {}
+    for root in _agy_roots():
+        for directory, dirs_only in ((root / "brain", True), (root / "conversations", False)):
+            try:
+                with os.scandir(directory) as it:
+                    for entry in it:
+                        if entry.name.startswith("."):
+                            continue
+                        if dirs_only:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                            sid = entry.name
+                        else:
+                            if not entry.name.endswith(".db") or not entry.is_file(follow_symlinks=False):
+                                continue
+                            sid = entry.name[:-3]
+                        if not sid:
+                            continue
+                        try:
+                            mtime = entry.stat(follow_symlinks=False).st_mtime
+                        except OSError:
+                            mtime = 0.0
+                        if sid not in seen or mtime > seen[sid]:
+                            seen[sid] = mtime
+            except OSError:
+                pass
+    return [(sid, "", mtime) for sid, mtime in sorted(seen.items(), key=lambda kv: kv[1], reverse=True)]
+
+
+def _match_prefix(candidates: list[tuple[str, str, float]], prefix: str) -> list[tuple[str, str, float]]:
+    exact = [s for s in candidates if s[0] == prefix]
+    if exact:
+        return [exact[0]]
+    seen: set[str] = set()
+    hits: list[tuple[str, str, float]] = []
+    for s in candidates:
+        if s[0].startswith(prefix) and s[0] not in seen:
+            seen.add(s[0])
+            hits.append(s)
+    return hits
+
+
+def _pick_session(prefix: str, *, latest: bool = False) -> tuple[str, str, str]:
     """(session id, folder, error)."""
     lines = _log_lines()
     sessions = _sessions(lines)
+    folder_of = {s[0]: s[1] for s in sessions if s[1]}
+    env_sid = env_session_id()
     if prefix:
-        hits = [s for s in sessions if s[0].startswith(prefix)] or \
-               [(k, "", 0.0) for k in _load() if k.startswith(prefix)]
+        candidates = list(sessions)
+        candidates.extend((k, folder_of.get(k, ""), 0.0) for k in _load())
+        if env_sid:
+            candidates.append((env_sid, folder_of.get(env_sid) or Path.cwd().name, time.time()))
+        exact = [s for s in candidates if s[0] == prefix]
+        if exact:
+            sid, folder, _ = exact[0]
+            return sid, folder or folder_of.get(sid, ""), ""
+        # Combine active + Antigravity session stores before prefix disambiguation so non-exact collisions fail closed.
+        hits = _match_prefix(candidates + _agy_sessions(), prefix)
         if len(hits) != 1:
-            near = "; ".join(f"{s[0][:12]} (folder {s[1] or '?'})" for s in sessions[:6]) or "none in the hook log"
-            return "", "", (f"--session {prefix}: {'no' if not hits else 'more than one'} matching session; "
-                            f"recent sessions: {near}")
-        return hits[0][0], hits[0][1], ""
+            if not hits:
+                near = "; ".join(f"{s[0]} (folder {s[1] or '?'})" for s in sessions[:6]) or "none in the hook log"
+                return "", "", f"--session {prefix}: no matching session; recent sessions: {near}"
+            listing = ", ".join(s[0] for s in hits[:6])
+            return "", "", f"--session {prefix}: more than one matching session ({listing})"
+        sid, folder, _ = hits[0]
+        return sid, folder or folder_of.get(sid, ""), ""
+    if latest:
+        if sessions:
+            return sessions[0][0], sessions[0][1], ""
+        if env_sid:
+            return env_sid, Path.cwd().name, ""
+        agy = _agy_sessions()
+        if agy:
+            return agy[0][0], "", ""
+        return "", "", "no session found in the hook log or Antigravity session store"
+    if env_sid:
+        return env_sid, folder_of.get(env_sid) or Path.cwd().name, ""
     if not sessions:
-        return "", "", "no session found in the hook log"
+        return "", "", "no session found in the hook log (pass --session ID or --latest)"
     recent = [s for s in sessions if s[2] >= sessions[0][2] - 600]
-    listing = "; ".join(f"--session {s[0][:12]} (folder {s[1] or '?'})" for s in recent[:6])
+    listing = "; ".join(f"--session {s[0]} (folder {s[1] or '?'})" for s in recent[:6])
     if _blocked_without_session(lines, time.time() - 600):
         return "", "", ("a call blocked in the last 10 minutes carried no session id, so the newest session may be "
-                        "the wrong one; add the session you mean: " + listing)
+                        "the wrong one; pass --latest or add the session you mean: " + listing)
     if len(recent) > 1:
         return "", "", ("several agent sessions were active in the last 10 minutes; use the command from the block "
-                        "message, or add one of: " + listing)
+                        "message, pass --latest, or add one of: " + listing)
     return sessions[0][0], sessions[0][1], ""
 
 
-def _values(args: list[str], flag: str) -> list[str]:
-    out = []
-    for i, a in enumerate(args):
-        if a == flag and i + 1 < len(args):
-            out.append(args[i + 1].strip())
-        elif a.startswith(flag + "="):
-            out.append(a.split("=", 1)[1].strip())
-    return [v for v in out if v]
+_VALUE_FLAGS = ("--email", "--host", "--session")
+
+
+def _parse_args(args: list[str]) -> tuple[dict, str]:
+    """Parse CLI args strictly: reject unknown flags, unexpected positionals, and option values starting with `-`."""
+    parsed = {"emails": [], "hosts": [], "session": "", "flags": set(), "hours": 2.0}
+    i, n = 0, len(args)
+    nums: list[str] = []
+    while i < n:
+        a = args[i]
+        matched_val = False
+        for flag in _VALUE_FLAGS:
+            if a == flag or a.startswith(flag + "="):
+                matched_val = True
+                if a == flag:
+                    val = args[i + 1].strip() if i + 1 < n else ""
+                    i += 2
+                else:
+                    val = a.split("=", 1)[1].strip()
+                    i += 1
+                if not val or val.startswith("-"):
+                    return parsed, f"{flag} requires a non-flag value"
+                if flag == "--session":
+                    parsed["session"] = val
+                elif flag == "--email":
+                    parsed["emails"].append(val)
+                else:
+                    parsed["hosts"].append(val)
+                break
+        if matched_val:
+            continue
+        if a in ("--clear", "--list", "--ask", "--off", "--latest", "-h", "--help"):
+            parsed["flags"].add(a)
+        elif a.replace(".", "", 1).isdigit():
+            nums.append(a)
+        else:
+            return parsed, f"unrecognized argument {a!r}"
+        i += 1
+    if len(nums) > 1:
+        return parsed, f"unexpected extra duration {nums[1]!r}"
+    if nums:
+        parsed["hours"] = float(nums[0])
+    return parsed, ""
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if "-h" in args or "--help" in args:
-        print(USAGE)
-        return 0
+    is_control = any(a == "--control-once" or a.startswith("--control-once=") for a in args)
+    parsed: dict = {"flags": set()}
+    if not is_control:
+        parsed, parse_err = _parse_args(args)
+        if parse_err:
+            print(f"whoami-guard: {parse_err}; nothing changed", file=sys.stderr)
+            return 1
+        if "-h" in parsed["flags"] or "--help" in parsed["flags"]:
+            print(USAGE)
+            return 0
+    flags = parsed["flags"]
     now = time.time()
-    if "--clear" in args or "--list" not in args:
+    if is_control or "--clear" in flags or "--list" not in flags:
         # every change reads and writes sessions.json under one lock (Sol review r2: an exception command running
         # next to --clear could write the old exceptions back after it)
         lock = _lock()
@@ -155,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 1
         try:
-            return _change(args, now)
+            return _control_once(args) if is_control else _change(now, parsed)
         finally:
             try:
                 lock.unlink(missing_ok=True)
@@ -200,11 +359,10 @@ def _lock(home: Path | None = None) -> Path | None:
         time.sleep(0.05)
 
 
-def _change(args: list[str], now: float) -> int:
+def _change(now: float, parsed: dict) -> int:
     """--clear or a new exception, called with the lock held."""
-    if any(a == "--control-once" or a.startswith("--control-once=") for a in args):
-        return _control_once(args)
-    if "--clear" in args:
+    flags = parsed["flags"]
+    if "--clear" in flags:
         # A new epoch revokes every approval and pending question at once, also one a PostToolUse writes back after
         # the delete below (it carries the old epoch). Only this command writes sessions.json.
         try:
@@ -221,17 +379,17 @@ def _change(args: list[str], now: float) -> int:
                   "and count for nothing", file=sys.stderr)
         return 0
     data = _load()
-    prefix = next((a.split("=", 1)[1] for a in args if a.startswith("--session=")), "") or \
-        (_values(args, "--session") or [""])[0]
-    sid, folder, err = _pick_session(prefix.strip())
+    latest = "--latest" in flags
+    prefix = parsed["session"]
+    if prefix and latest:
+        print("whoami-guard: cannot combine --session and --latest; nothing changed", file=sys.stderr)
+        return 1
+    sid, folder, err = _pick_session(prefix, latest=True) if latest else _pick_session(prefix)
     if err:
         print(f"whoami-guard: {err}; nothing changed", file=sys.stderr)
         return 1
-    emails, hosts = _values(args, "--email"), _values(args, "--host")
-    skip = {i + 1 for i, a in enumerate(args) if a in ("--email", "--host", "--session")}
-    nums = [a for i, a in enumerate(args) if i not in skip and a.replace(".", "", 1).isdigit()]
-    hours = float(nums[0]) if nums else 2.0
-    mode = "off" if "--off" in args else "ask" if ("--ask" in args or not (emails or hosts)) else ""
+    emails, hosts, hours = parsed["emails"], parsed["hosts"], parsed["hours"]
+    mode = "off" if "--off" in flags else "ask" if ("--ask" in flags or not (emails or hosts)) else ""
     rec = data.get(sid, {})
     rec.update(until=now + hours * 3600, folder=folder or rec.get("folder", ""))
     if mode:

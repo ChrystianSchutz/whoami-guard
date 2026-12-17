@@ -115,4 +115,4 @@ def test_own_address_is_not_offered_an_email_exception(tmp_path, monkeypatch):
     assert "--email" not in _reason(ev) and " 1 --ask --session abc`" in _reason(ev)
     ev = {"tool_name": "Bash", "tool_input": {"command": "curl -H 'From: a.b@corp.io' https://x.org"},
           "session_id": "abc"}
-    assert " --email ADDRESS --session abc`" in _reason(ev)
+    assert " --email a.b@corp.io --session abc`" in _reason(ev)
