@@ -4,7 +4,7 @@
     HTTP hook (Claude Code):     python -I -m egress_guard.hook --serve 127.0.0.1:8977
 
 Identity comes from ~/.egress-guard/identity.json ({"emails": [...], "names": [...], "extra": [...],
-"allow_hosts": [...], "strict": false}); when the file has no e-mail or name, we add `git config user.email` /
+"allow_hosts": [...], "own_hosts": [...], "strict": false}); when the file has no e-mail or name, we add `git config user.email` /
 `user.name` and the Claude Code account e-mail from ~/.claude.json (read locally, never sent anywhere), plus the
 "First Last" spelled by a "first.last@" address (full name only; not for role mailboxes such as info.support@) and,
 verbatim, a git user.name that carries a machine label (not when every word is a label, e.g. "Admin User").
@@ -26,10 +26,18 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from egress_guard.ownhost import ssh_aliases
 from egress_guard.scan import ASK_KINDS, FUZZY_MAX, SHELL_TOOLS, Identity, scan_tool_call
 
 HOME = Path(os.environ.get("EGRESS_GUARD_HOME", Path.home() / ".egress-guard"))
 CODEX = "--codex" in sys.argv  # Codex hook command: findings that would ask are denied (Codex has no "ask")
+SESSION_ENV_VARS = (
+    "CLAUDE_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "AGY_CONVERSATION_ID",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+)
 REASON = ("whoami-guard blocked this call: it would send the user's own {kinds} to an outside service. Personal "
           "data from your context (account e-mail, name) must never go into requests, headers, URLs or bodies, even "
           "when a site asks for contact details. Use a generic identifier without personal data (for example "
@@ -55,8 +63,11 @@ def load_identity() -> tuple[Identity, bool]:
     f = HOME / "identity.json"
     if f.exists():
         cfg = json.loads(f.read_text(encoding="utf-8"))
+    raw_own = cfg.get("own_hosts", [])
+    own_hosts = [x for x in raw_own if isinstance(x, str)] if isinstance(raw_own, list) else []
     ident = Identity(emails=list(cfg.get("emails", [])), names=list(cfg.get("names", [])),
                      extra=list(cfg.get("extra", [])), allow_hosts=list(cfg.get("allow_hosts", [])),
+                     own_hosts=own_hosts + ssh_aliases(),
                      ignore=list(cfg.get("ignore", [])), fuzzy=str(cfg.get("fuzzy", "ask")),
                      contact_fields=str(cfg.get("contact_fields", "ask")),
                      allow_emails=list(cfg.get("allow_emails", [])) + list(cfg.get("contact_alias", [])), first_alone=bool(cfg.get("first_alone", False)),
@@ -158,7 +169,8 @@ SELF_REASON = ("whoami-guard blocked this control operation. A conversational ye
 # record an approval the user never gave.
 _CTRL = re.compile(r"whoami-guard-allow|egress_guard[./\\]allow|\.egress-guard|run_hook\.py|whoami-guard-hook|"
                    r"whoami-guard-codex|egress_guard[./\\](?:hook|codex)|egress_guard\s+import\s+(?:hook|codex)|"
-                   r"\.claude[/\\]+settings(?:\.local)?\.json|\.codex[/\\]+(?:config\.toml|hooks\.json)", re.I)
+                   r"\.claude[/\\]+settings(?:\.local)?\.json|\.codex[/\\]+(?:config\.toml|hooks\.json)|"
+                   r"\.gemini[/\\]+(?:antigravity[^/\\]*|config)[/\\]+(?:settings|hooks)\.json", re.I)
 _ASSIGN = re.compile(r"(?:^|[\s;&|(]|\$env:)EGRESS_GUARD_\w+\s*=|\b(?:setx|set)\s+EGRESS_GUARD_\w+", re.I)
 # a write INTO a control file: redirect or tee target, PowerShell writers (sed: _sed_touches; perl is no reader)
 _WRITE = re.compile(r"(?:>>?|\btee\s+(?:-a\s+)?|Set-Content|Add-Content|Out-File)\s*(?:-\w+\s+)*[\"']?[^\s;&|]*(?:"
@@ -208,7 +220,8 @@ def _segments(cmd: str) -> list[str]:
 
 
 _MARK = re.compile(r"whoami-guard|egress_guard|egress-guard", re.I)
-_SETTINGS = re.compile(r"[/\\]\.claude[/\\]settings(?:\.local)?\.json$|[/\\]\.codex[/\\](?:config\.toml|hooks\.json)$",
+_SETTINGS = re.compile(r"[/\\]\.claude[/\\]settings(?:\.local)?\.json$|[/\\]\.codex[/\\](?:config\.toml|hooks\.json)$|"
+                       r"[/\\]\.gemini[/\\](?:antigravity[^/\\]*|config)[/\\](?:settings|hooks)\.json$",
                        re.I)
 
 
@@ -324,11 +337,15 @@ def _hook_entries(text: str, toml: bool = False):
         return None
     out = set()
     hooks = data.get("hooks") if isinstance(data, dict) else None
-    for event, groups in (hooks.items() if isinstance(hooks, dict) else []):
-        for g in groups if isinstance(groups, list) else [groups]:
-            spec = json.dumps(g, sort_keys=True)
-            if _MARK.search(spec):
-                out.add((event, spec))
+    tables = [("", hooks)] if isinstance(hooks, dict) else (
+        [(k, v) for k, v in data.items() if isinstance(v, dict)] if isinstance(data, dict) else []
+    )
+    for ns, tbl in tables:
+        for event, groups in tbl.items():
+            for g in groups if isinstance(groups, list) else [groups]:
+                spec = json.dumps(g, sort_keys=True)
+                if _MARK.search(spec):
+                    out.add((f"{ns}:{event}" if ns else event, spec))
     return out
 
 
@@ -412,7 +429,8 @@ def _touches_controls(event: dict) -> bool:
                 return True
         except (OSError, ValueError):
             return True
-        return _drops_hook(path, inp)
+        norm = os.path.abspath(os.path.expanduser(path))
+        return _drops_hook(norm, inp) or _drops_hook(str(p), inp)
     return False
 
 
@@ -663,7 +681,7 @@ def _is_codex(event: dict) -> bool:
 def remember(event: dict) -> dict:
     """PostToolUse: the call ran, so if this session's hook asked about exactly this call (same tool_use_id, same
     content), the user said yes: remember its findings for the same destinations. Never blocks, never prints."""
-    sid = str(event.get("session_id") or "")
+    sid = event_session_id(event)
     if not sid or _is_codex(event) or str(event.get("permission_mode") or "") in _NO_MEMORY_MODES:
         return {}
     data = _load_approvals()
@@ -716,10 +734,29 @@ def _ask_pending(event: dict, sid: str, data: dict | None, keys: list[tuple[str,
     _save_approvals(data)
 
 
-_HOST = re.compile(r"https?://(?:[^/\s'\"@]*@)?([A-Za-z0-9.-]+)", re.IGNORECASE)
+_HOST = re.compile(r"https?://(?:[^/\s'\"@]*@)?([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)", re.IGNORECASE)
 
 
 MAX_HOSTS = 12
+
+
+def env_session_id() -> str:
+    """Active session / conversation ID from harness environment variables."""
+    for key in SESSION_ENV_VARS:
+        v = os.environ.get(key, "").strip()
+        if v:
+            return v
+    return ""
+
+
+def event_session_id(event: dict) -> str:
+    """Session / conversation ID from the hook payload (Claude Code, Codex, Antigravity)."""
+    if isinstance(event, dict):
+        for key in ("session_id", "sessionId", "conversation_id", "conversationId"):
+            v = event.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return ""
 
 
 def _hosts(event: dict, allowed: list[str] | tuple[str, ...] = ()) -> list[str]:
@@ -765,7 +802,7 @@ def _owner_handoff(event: dict) -> str:
 def _control_escalation(event: dict) -> str:
     from egress_guard import control
 
-    sid = str(event.get("session_id") or "")
+    sid = event_session_id(event)
     if not sid:
         return ("This call has no session id, so a scoped exception cannot be issued. "
                 "Report the missing session id to the user; do not choose another session.")
@@ -783,11 +820,13 @@ def _host_helps(ident: Identity, event: dict, hosts: list[str], strict: bool, co
     if not hosts or len(json.dumps(inp)) > FUZZY_MAX:
         return False
     after = scan_tool_call(str(event.get("tool_name") or ""), inp,
-                           replace(ident, allow_hosts=list(ident.allow_hosts) + hosts), strict, cwd=event.get("cwd"))
+                           replace(ident, allow_hosts=list(ident.allow_hosts) + hosts), strict, cwd=event.get("cwd"),
+                           allow_loopback_curl=True)
     return not after or (not codex and all("@" in f.kind for f in after))
 
 
-def _escalation(ident: Identity, event: dict, kinds: list[str], strict: bool = False) -> str:
+def _escalation(ident: Identity, event: dict, kinds: list[str], strict: bool = False,
+                found: list | None = None) -> str:
     """What the agent should do next: use an approved address, or ask the user with a reason and the exact command
     that approves it (a standalone escalation; nothing is sent anywhere)."""
     out = ""
@@ -800,7 +839,10 @@ def _escalation(ident: Identity, event: dict, kinds: list[str], strict: bool = F
     # outside Codex); --email covers only someone else's address in a contact field (the user's own address and name
     # have no allow list); Codex has no questions, so there only --off helps (Astra reviews r4, r5).
     if kinds and all(k.split("@")[0] == "contact-email" for k in kinds) and not codex:
-        args, what = ["--email", "ADDRESS"], "allows that address"
+        contact_addrs = sorted({f.needle for f in (found or [])
+                                if f.kind.split("@")[0] == "contact-email" and f.needle and not f.needle.startswith("-")})
+        args = [x for e in contact_addrs[:3] for x in ("--email", e)] or ["--email", "ADDRESS"]
+        what = "allows that address"
     elif _host_helps(ident, event, hosts, strict, codex):
         args, what = [x for h in hosts for x in ("--host", h)], "allows these sites"
     elif codex:
@@ -808,9 +850,9 @@ def _escalation(ident: Identity, event: dict, kinds: list[str], strict: bool = F
                       "would be sent and why. Leave the decision and any manual action to the user.")
     else:
         args, what = ["1", "--ask"], "turns blocks into questions for one hour"
-    sid = str(event.get("session_id") or "")
-    if sid:  # bind the approval to the session that asked, not to whichever session logged last (Sol review r2)
-        args += ["--session", sid if codex else sid[:12]]
+    sid = event_session_id(event)
+    if sid:  # bind the approval to the exact session that asked, not to whichever session logged last
+        args += ["--session", sid]
         where = "in this session only"
     else:  # without an id the command would pick the newest logged session, maybe another one (Sol review r3)
         args += ["--session", "ID"]  # no <id>: bash reads `<id` as a redirect
@@ -872,24 +914,25 @@ def decide(event: dict, ident: Identity, strict: bool) -> dict:
     t0 = time.perf_counter()
     from egress_guard import control
 
+    sid = event_session_id(event)
+    folder = Path(str(event.get("cwd") or "")).name
     if _touches_controls(event) and not control.consume(event, HOME):
         _log({"ts": time.time(), "tool": event.get("tool_name"), "blocked": True, "kinds": ["self-protection"],
-              "session": str(event.get("session_id") or ""), "folder": Path(str(event.get("cwd") or "")).name})
+              "session": sid, "folder": folder})
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                        "permissionDecisionReason": SELF_REASON + _control_escalation(event)}}
     if os.environ.get("EGRESS_GUARD_AI_AUTHOR", "").strip().lower() != "allow" and (what := _ai_author(event)):
         # independent of session exceptions: it is a rule about authorship, not a question about personal data
         _log({"ts": time.time(), "tool": event.get("tool_name"), "blocked": True, "kinds": ["ai-author"],
-              "session": str(event.get("session_id") or ""), "folder": Path(str(event.get("cwd") or "")).name})
+              "session": sid, "folder": folder})
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                        "permissionDecisionReason": AI_AUTHOR_REASON.format(what=what)}}
-    sid = str(event.get("session_id") or "")
     rec = session_rec(sid)
     if rec.get("emails") or rec.get("hosts"):
         ident = replace(ident, allow_emails=ident.allow_emails + list(rec.get("emails", [])),
                         allow_hosts=ident.allow_hosts + list(rec.get("hosts", [])))
     found = scan_tool_call(event.get("tool_name", ""), event.get("tool_input", {}), ident, strict,
-                           cwd=event.get("cwd"))
+                           cwd=event.get("cwd"), allow_loopback_curl=True)
     mode = str(rec.get("mode") or "") or os.environ.get("EGRESS_GUARD_MODE", "").strip().lower()
     codex = _is_codex(event)
     approved, memo, data, epoch = 0, [], None, ""
@@ -918,7 +961,7 @@ def decide(event: dict, ident: Identity, strict: bool) -> dict:
     kinds = sorted({f.kind for f in found})
     # session id and folder name (no personal data) so `whoami-guard-allow` can find the session it is run in
     _log({"ts": time.time(), "tool": event.get("tool_name"), "blocked": bool(found), "kinds": kinds,
-          "session": sid, "folder": Path(str(event.get("cwd") or "")).name,
+          "session": sid, "folder": folder,
           "ms": round((time.perf_counter() - t0) * 1000, 3), **({"approved": approved} if approved else {})})
     if not found:
         return {}
@@ -933,7 +976,7 @@ def decide(event: dict, ident: Identity, strict: bool) -> dict:
     if hard:
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                        "permissionDecisionReason": REASON.format(kinds=", ".join(kinds))
-                                       + _escalation(ident, event, kinds, strict)}}
+                                       + _escalation(ident, event, kinds, strict, found)}}
     _ask_pending(event, sid, data, memo, epoch)
     memory = (" If the user approves, the same data in the same call (for gh: the same gh command group, target host "
               "and folder) is not "
@@ -941,7 +984,7 @@ def decide(event: dict, ident: Identity, strict: bool) -> dict:
               "`whoami-guard-allow --clear` forgets).") if memo else ""
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
                                    "permissionDecisionReason": ASK_REASON.format(kinds=", ".join(kinds))
-                                   + _escalation(ident, event, kinds, strict) + memory}}
+                                   + _escalation(ident, event, kinds, strict, found) + memory}}
 
 
 def _hard(ident: Identity, kinds) -> list[str]:
@@ -1002,6 +1045,10 @@ def main() -> int:
     event = None
     try:
         event = json.loads(sys.stdin.read() or "{}")
+        if isinstance(event, dict) and not event_session_id(event):
+            env_sid = env_session_id()
+            if env_sid:
+                event["session_id"] = env_sid
         if isinstance(event, dict) and event.get("hook_event_name") == "PostToolUse":
             # the approval memory; it never blocks and never needs the identity (fast path, every tool call)
             out = handle(event, None, False)
