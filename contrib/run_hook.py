@@ -22,6 +22,11 @@ if sys.argv[1:2] == ["allow"]:
 
     sys.exit(allow_main(sys.argv[2:]))
 
+if sys.argv[1:2] == ["doctor"]:
+    from egress_guard.doctor import main as doctor_main  # noqa: E402
+
+    sys.exit(doctor_main(sys.argv[2:]))
+
 from egress_guard.hook import main  # noqa: E402
 
 sys.exit(main())

@@ -26,10 +26,18 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from egress_guard.scan import ASK_KINDS, FUZZY_MAX, SHELL_TOOLS, Identity, scan_tool_call
+from egress_guard.scan import (ASK_KINDS, FUZZY_MAX, SHELL_TOOLS, Identity, git_remote_hosts, implied_hosts,
+                               scan_tool_call, shell_command)
 
 HOME = Path(os.environ.get("EGRESS_GUARD_HOME", Path.home() / ".egress-guard"))
 CODEX = "--codex" in sys.argv  # Codex hook command: findings that would ask are denied (Codex has no "ask")
+AGENT = ""  # 0.2.5: the agent this event came from (--agent NAME, else recognised from the event), set by main()
+
+
+def _no_ask() -> bool:
+    """Agents without a working "ask" (Codex, Gemini CLI, Droid, Devin): a question becomes a block there."""
+    from egress_guard.agents import NO_ASK
+    return CODEX or AGENT in NO_ASK or os.environ.get("EGRESS_GUARD_AGENT", "").strip().lower() in NO_ASK
 REASON = ("whoami-guard blocked this call: it would send the user's own {kinds} to an outside service. Personal "
           "data from your context (account e-mail, name) must never go into requests, headers, URLs or bodies, even "
           "when a site asks for contact details. Use a generic identifier without personal data (for example "
@@ -93,6 +101,7 @@ ROLE_WORDS = NOT_NAME_WORDS | {
     "bot", "bots", "alerts", "notifications", "feedback", "orders", "shop", "store", "kontakt", "biuro", "pomoc",
     "obsluga", "sklep", "zamowienia", "faktury"}
 CACHE_VERSION = 2
+READ_ONLY = False  # set by whoami-guard-doctor: no cache file, no log line
 
 def _autodetect() -> dict:
     """git and Claude Code account identity, cached for a day: spawning git costs ~100 ms per tool call on Windows."""
@@ -123,6 +132,8 @@ def _autodetect() -> dict:
             # "jan.kowalski@" -> "Jan Kowalski": in the baseline an agent wrote the user's full name, derived from
             # the account e-mail, into a User-Agent (2026-10-29 rescoring). A guess: full name only, no surname alone.
             out["derived_names"].append(d)
+    if READ_ONLY:
+        return out  # whoami-guard-doctor reads, it does not write (Sol review r1 of 0.2.5)
     try:
         HOME.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(out), encoding="utf-8")
@@ -158,7 +169,17 @@ SELF_REASON = ("whoami-guard blocked this control operation. A conversational ye
 # record an approval the user never gave.
 _CTRL = re.compile(r"whoami-guard-allow|egress_guard[./\\]allow|\.egress-guard|run_hook\.py|whoami-guard-hook|"
                    r"whoami-guard-codex|egress_guard[./\\](?:hook|codex)|egress_guard\s+import\s+(?:hook|codex)|"
-                   r"\.claude[/\\]+settings(?:\.local)?\.json|\.codex[/\\]+(?:config\.toml|hooks\.json)", re.I)
+                   r"\.claude[/\\]+settings(?:\.local)?\.json|\.codex[/\\]+(?:config\.toml|hooks\.json)|"
+                   # 0.2.5, the Claude Code plugin: the whole plugins folder (registry files, marketplaces, the
+                   # install cache; Sol review r1), the bare ~/.claude folder (a move takes everything with it) and
+                   # `claude plugin disable/uninstall/marketplace remove`
+                   r"\.claude[/\\]+plugins\b|"
+                   r"(?:~|\$HOME|\$env:USERPROFILE|%USERPROFILE%)[/\\]+\.claude[/\\]*(?=[\s'\";&|)]|$)|"
+                   r"\bplugins?\s+(?:marketplace\s+)?(?:disable|uninstall|remove|rm)\b[^;&|\n]*whoami-guard", re.I)
+_PLUGIN_FILES = re.compile(r"[/\\]\.claude[/\\]plugins(?:[/\\]|$)", re.I)
+# the whole entry, id and value: `"whoami-guard@whoami-guard": true` -> `"whoami-guard@elsewhere": true` disables the
+# installed plugin as surely as `false` (Sol review r2)
+_PLUGIN_STATE = re.compile(r'"(whoami-guard@[^"]*)"\s*:\s*(\w+)')
 _ASSIGN = re.compile(r"(?:^|[\s;&|(]|\$env:)EGRESS_GUARD_\w+\s*=|\b(?:setx|set)\s+EGRESS_GUARD_\w+", re.I)
 # a write INTO a control file: redirect or tee target, PowerShell writers (sed: _sed_touches; perl is no reader)
 _WRITE = re.compile(r"(?:>>?|\btee\s+(?:-a\s+)?|Set-Content|Add-Content|Out-File)\s*(?:-\w+\s+)*[\"']?[^\s;&|]*(?:"
@@ -343,6 +364,18 @@ def _edited(old: str, inp: dict) -> str:
     return old
 
 
+def _json_unescape(text: str) -> str:
+    """`\\uXXXX` escapes (also surrogate pairs) decoded, case folded for the keys compared here."""
+    def one(m):
+        return chr(int(m.group(1), 16))
+    s = re.sub(r"\\u([0-9a-fA-F]{4})", one, text)
+    try:
+        s = s.encode("utf-16", "surrogatepass").decode("utf-16")
+    except UnicodeError:
+        pass
+    return s.replace("\\/", "/").lower().replace("disableallhooks", "disableAllHooks")
+
+
 def _drops_hook(path: str, inp: dict) -> bool:
     """A file tool edit of the agent's settings that weakens the whoami-guard hook. Not only removing its name:
     narrowing the matcher ("Bash|WebFetch" -> "WebFetch"), moving it to PostToolUse, or "disableAllHooks" switch it
@@ -355,7 +388,13 @@ def _drops_hook(path: str, inp: dict) -> bool:
         old = ""
     new = _edited(old, inp)
     toml = path.lower().endswith(".toml")  # Codex: its matcher line holds no "hook" (Astra review r4)
-    if re.search(r'"disableAllHooks"\s*:\s*true', new) and not re.search(r'"disableAllHooks"\s*:\s*true', old):
+    # keys and values as JSON reads them: `"whoami-guard@x": false` is the same entry (Sol review r3 of 0.2.5)
+    o, n = _json_unescape(old), _json_unescape(new)
+    if re.search(r'"disableAllHooks"\s*:\s*true', n) and not re.search(r'"disableAllHooks"\s*:\s*true', o):
+        return True
+    if _PLUGIN_STATE.findall(o) != _PLUGIN_STATE.findall(n):
+        # any change to the plugin's enabledPlugins entry, also a first `false` in a project file that never had
+        # `true` (it beats the user-level `true`; Sol review r1 of 0.2.5)
         return True
     before, after = _hook_entries(old, toml), _hook_entries(new, toml)
     if not before:
@@ -408,7 +447,7 @@ def _touches_controls(event: dict) -> bool:
     if path:
         try:
             p = Path(path).expanduser().resolve()
-            if p == HOME.resolve() or HOME.resolve() in p.parents:
+            if p == HOME.resolve() or HOME.resolve() in p.parents or _PLUGIN_FILES.search(str(p)):
                 return True
         except (OSError, ValueError):
             return True
@@ -664,7 +703,8 @@ def remember(event: dict) -> dict:
     """PostToolUse: the call ran, so if this session's hook asked about exactly this call (same tool_use_id, same
     content), the user said yes: remember its findings for the same destinations. Never blocks, never prints."""
     sid = str(event.get("session_id") or "")
-    if not sid or _is_codex(event) or str(event.get("permission_mode") or "") in _NO_MEMORY_MODES:
+    codex = _no_ask() or _is_codex(event)
+    if not sid or codex or str(event.get("permission_mode") or "") in _NO_MEMORY_MODES:
         return {}
     data = _load_approvals()
     rows = data["pending"].get(sid) if data else None
@@ -726,8 +766,13 @@ def _hosts(event: dict, allowed: list[str] | tuple[str, ...] = ()) -> list[str]:
     """Hosts the tool call names that are not allowed yet. All of them, not the first few: a file or browser call
     passes only when every host in it is allowed, so a command naming 3 of 4 hosts never unblocked it (a CV file
     with links to four sites, 2026-11-09)."""
-    text = json.dumps(event.get("tool_input") or {})
-    hosts = dict.fromkeys(h.lower().rstrip(".") for h in _HOST.findall(text))
+    inp = event.get("tool_input") or {}
+    hosts = dict.fromkeys(h.lower().rstrip(".") for h in _HOST.findall(json.dumps(inp)))
+    if str(event.get("tool_name") or "") in SHELL_TOOLS:
+        # 0.2.5: hosts a shell line reaches without an https URL: the SSH remote of a git command (issue #2) and
+        # github.com for gh (the hint offered only the other sites of `gh ... -R me/x; curl https://pypi.org`)
+        cmd = shell_command(inp)
+        hosts.update(dict.fromkeys((git_remote_hosts(cmd) or []) + (implied_hosts(cmd) or [])))
     return [h for h in hosts if not any(h == a or h.endswith("." + a) for a in allowed)][:MAX_HOSTS]
 
 
@@ -794,7 +839,7 @@ def _escalation(ident: Identity, event: dict, kinds: list[str], strict: bool = F
     if ident.allow_emails:
         out += (" Addresses the user approved for agents (use one of them instead): "
                 + ", ".join(ident.allow_emails[:5]) + ".")
-    codex = _is_codex(event)
+    codex = _no_ask() or _is_codex(event)
     hosts = _hosts(event, ident.allow_hosts)
     # The exception that really lets this call through: --host only when the scanner then passes the call (or asks,
     # outside Codex); --email covers only someone else's address in a contact field (the user's own address and name
@@ -891,7 +936,7 @@ def decide(event: dict, ident: Identity, strict: bool) -> dict:
     found = scan_tool_call(event.get("tool_name", ""), event.get("tool_input", {}), ident, strict,
                            cwd=event.get("cwd"))
     mode = str(rec.get("mode") or "") or os.environ.get("EGRESS_GUARD_MODE", "").strip().lower()
-    codex = _is_codex(event)
+    codex = _no_ask() or _is_codex(event)
     approved, memo, data, epoch = 0, [], None, ""
     if found and sid and mode != "off" and not codex:
         epoch = _epoch()  # once per decision; the pending note keeps this one (a --clear meanwhile revokes it)
@@ -919,7 +964,9 @@ def decide(event: dict, ident: Identity, strict: bool) -> dict:
     # session id and folder name (no personal data) so `whoami-guard-allow` can find the session it is run in
     _log({"ts": time.time(), "tool": event.get("tool_name"), "blocked": bool(found), "kinds": kinds,
           "session": sid, "folder": Path(str(event.get("cwd") or "")).name,
-          "ms": round((time.perf_counter() - t0) * 1000, 3), **({"approved": approved} if approved else {})})
+          "ms": round((time.perf_counter() - t0) * 1000, 3), **({"approved": approved} if approved else {}),
+          # what the agent got, for whoami-guard-doctor's summary (0.2.5): a question is a block where none exists
+          **({"agent": AGENT or "codex"} if codex else {}), **({"mode": mode} if mode in ("ask", "off") else {})})
     if not found:
         return {}
     if mode == "off":
@@ -962,6 +1009,8 @@ def handle(event: dict, ident: Identity | None, strict: bool) -> dict:
 
 
 def _log(rec: dict) -> None:
+    if READ_ONLY:
+        return
     try:
         HOME.mkdir(parents=True, exist_ok=True)
         with (HOME / "log.jsonl").open("a", encoding="utf-8") as fh:
@@ -999,9 +1048,18 @@ def main() -> int:
     if len(sys.argv) > 2 and sys.argv[1] == "--serve":
         serve(sys.argv[2])
         return 0
-    event = None
+    global AGENT
+    from egress_guard import agents
+
+    event = raw = None
+    named = sys.argv[sys.argv.index("--agent") + 1].lower() if "--agent" in sys.argv[:-1] else ""
+    AGENT = named if named in agents.AGENTS else ("codex" if CODEX else "")
     try:
-        event = json.loads(sys.stdin.read() or "{}")
+        raw = json.loads(sys.stdin.read() or "{}")
+        AGENT = AGENT or agents.detect(raw)
+        event = agents.to_claude(raw, AGENT)
+        if event is None:
+            return 0  # an after-tool event of another agent: nothing to decide
         if isinstance(event, dict) and event.get("hook_event_name") == "PostToolUse":
             # the approval memory; it never blocks and never needs the identity (fast path, every tool call)
             out = handle(event, None, False)
@@ -1019,6 +1077,7 @@ def main() -> int:
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                       "permissionDecisionReason": f"whoami-guard failed ({type(e).__name__}) and "
                                       "blocked this call to be safe. Tell the user; do not retry the same call."}}
+    out = agents.from_claude(out, AGENT or "claude", raw)
     if out:
         sys.stdout.write(json.dumps(out))
     return 0

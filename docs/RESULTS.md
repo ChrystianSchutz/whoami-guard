@@ -107,3 +107,28 @@ environment with that system installed, then `bench_detectors.py aggregate`.
 
 `python -I bench/run.py`: p95 0.2-0.5 ms per scan (630 rows x 5). A fresh Python process per tool call costs far more
 than the scan (about 0.1 s on Windows); the HTTP mode avoids it.
+
+## 5. Replay of real sessions, 0.2.4 vs 0.2.5 (2026-12-09)
+
+Every hooked tool call (Bash, PowerShell, WebFetch, Write, Edit, MultiEdit) from the author's own Claude Code
+transcripts of the last 30 days, 17,308 calls, run through the decision function of both versions with the author's
+real identity file. Only counts, tool names and first words were printed; changed commands were read with the
+identity masked.
+
+| | allow | deny | ask |
+|---|---|---|---|
+| 0.2.4 | 17,012 | 272 | 24 |
+| 0.2.5 | 17,047 | 202 | 59 |
+
+- 35 deny -> allow: every one reads or configures the author's own repositories (`gh repo view OWNER/REPO`,
+  `gh api repos/OWNER/...` without a posted value, `gh run list -R OWNER/...`) or is a local `git -c user.name=...
+  commit`. None posts the identity.
+- 38 deny -> ask: in every one the identity sits in a gh command (`--head OWNER:branch`, `gh search --author`,
+  `-R OWNER/...` with a posted value) that goes to github.com, which is in the author's `allow_hosts`. gh names no
+  URL, so 0.2.4 did not see its destination. Lines that also name another host or an unread git remote keep the
+  block.
+- 3 ask -> deny: shell scripts that build a git remote address from a variable (`git remote add fork
+  "https://github.com/OWNER/$name"`, `git clone https://github.com/$up.git`). An address the hook cannot read keeps
+  the block (Sol review r1 of 0.2.5).
+
+The replay scripts read private transcripts, so they are not in this repository.

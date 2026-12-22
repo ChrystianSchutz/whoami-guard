@@ -1,0 +1,10 @@
+{
+  "name": "whoami-guard",
+  "version": "0.4.0",
+  "description": "Stops coding agents from sending your own e-mail or name to outside services, and keeps AI co-authors out of your commits.",
+  "author": { "name": "Chrystian Schutz" },
+  "homepage": "https://chrystianschutz.github.io/whoami-guard/",
+  "repository": "https://github.com/ChrystianSchutz/whoami-guard",
+  "license": "MIT",
+  "keywords": ["privacy", "pii", "dlp", "hooks", "security"]
+}

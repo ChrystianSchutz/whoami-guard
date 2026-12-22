@@ -1,5 +1,85 @@
 # Changelog
 
+## 0.4.0 (2026-12-22)
+
+Developed as 0.2.5 on top of 0.2.4 and moved onto 0.3.0 (Codex installer) before release.
+
+
+**Claude Code plugin.** `/plugin install whoami-guard --marketplace ChrystianSchutz/whoami-guard` registers the
+PreToolUse hook (`"onFailure": "block"`) and the PostToolUse approval memory; no settings file to edit. The plugin
+runs its own bundled copy of the package with the first Python 3.12+ it finds, else through uv; with neither it
+exits 2, so the call is blocked instead of run unchecked (`plugin/whoami-guard-hook.sh`, `hooks/hooks.json`,
+`.claude-plugin/`). Needs Claude Code 2.1.295 or later (the first that honours `onFailure: "block"`; older
+versions let a call through when the hook crashes or times out). Self-protection covers it: agent commands that
+disable, uninstall or remove the plugin or its marketplace, anything that writes into, moves or deletes
+`~/.claude/plugins` (registry files, marketplaces, install cache) or moves `~/.claude` itself, and settings edits that
+change a `whoami-guard@...` entry in `enabledPlugins` (also a first `false` in a project settings file) are denied.
+The `/plugin` menu is yours: it is not a tool call.
+
+**More agents (beta): Gemini CLI, Cursor, GitHub Copilot CLI, Factory Droid, Devin.** `whoami-guard-hook --agent
+NAME` reads that agent's event format and tool names and answers in its output format (`src/egress_guard/agents.py`,
+written from each agent's hooks reference as published on 2026-12-08). Where the agent has no working "ask" for this
+hook (Gemini CLI, Droid, Devin) a question becomes a block, as under Codex; Cursor gets a block too (users report
+calls that ran after "ask"). Cursor and Copilot also run hooks from Claude Code's settings: they are recognised by
+markers in their events (never by tool name) and their tool names (`Shell`, `run_shell_command`) are mapped, so an
+existing Claude Code hook entry keeps working there. Droid and Devin send Claude Code's own fields, so their entries
+pass `--agent`. Only known after-tool and session events are skipped; an event name the adapter does not know is
+scanned as a tool call.
+
+**`whoami-guard-doctor`.** Read-only check of the install: the identity it protects (masked), every agent found on
+the machine (Claude Code settings hook, or the plugin: enabled, really installed with its fail-closed hook and
+launcher, Claude Code 2.1.295+; matcher coverage, `onFailure`, PostToolUse; Codex, Gemini CLI, Cursor, Copilot CLI,
+Droid: a parsed hook command under a pre-tool event, not a comment) with the exact entry for an unguarded one, a
+self-test with a made-up identity (in a temporary folder, ignoring an exception set in the terminal), and the last 7
+days of the local log (kinds and counts). It writes nothing and prints allowed hosts as a count. Exit code 1 when
+something is not guarded or cannot be verified. Also `run_hook.py doctor` for the plugin and `contrib/run_hook.py`
+installs.
+
+**Issue #2 (thanks to the reporter): an approved host now covers SSH Git remotes.** A git command that talks to a
+remote (`clone`, `fetch`, `pull`, `push`, `ls-remote`, `remote add|set-url`, `submodule add`) is read by that
+subcommand's own options and positions. When the remote word is `ssh://[user@]host[:port]/path` (IPv6 too),
+`[user@]host:path` (also an absolute path) or http(s) on an allowed host, the block becomes a question, as for HTTPS,
+and the block message offers `--host <host>`. The block stays for a named remote (`origin`: its URL lives in the git
+config), an option the parser does not know, `git -c ...`, `git -C dir` or another global option, a git config that cannot be read, an environment prefix
+(`GIT_SSH_COMMAND=...`), an address that a `url.<base>.insteadOf` / `pushInsteadOf` rule rewrites, `ext::` and
+other remote helpers, pipes, substitutions and redirections. `scp`, `ssh` and other commands are unchanged.
+
+**An allowed host counts for its own command only.** A shell line is judged command by command: a finding in one
+command is softened only when that command's own destinations are all allowed. `gh issue list; curl -d "<name>"
+$(cat url.txt)` no longer borrows gh's github.com for the curl. `git -c user.name=... commit` counts as local, like
+`git commit`.
+
+**gh: your own repository by position, and gh's real destination.**
+
+- `gh repo view|clone OWNER/REPO`, `gh repo list OWNER` and the owner in a `gh api repos/OWNER/...` or `users/OWNER`
+  endpoint are your own account, like `-R OWNER/REPO` since 0.2.3. Only these read-only forms are cut; commands
+  that post text (`repo create`, `repo edit`, `--description`, `--title`, bodies, `-f` values) are checked whole.
+  The owner (also `-R OWNER/...`) is cut only when gh talks to github.com: on GitHub Enterprise, with `GH_HOST`, or
+  with a positional `HOST/OWNER/REPO` the same word may be your name going to a host you never approved.
+- A gh command goes to github.com although it names no URL, or to its `--hostname`, the host of `-R HOST/OWNER/REPO`
+  (also `-RHOST/...` and `--repo=HOST/...`), `GH_HOST`, the host of `GH_REPO`, or the folder's git remote when that
+  is not github.com. That host now counts: with `github.com` in `allow_hosts` a gh command that posts your name asks
+  instead of blocking (shell lines with an allowed host always ask, never pass), and a block message for
+  `gh ... ; curl https://pypi.org/...` offers `--host github.com` next to `--host pypi.org`, not only the latter.
+- Replay of the tool calls from the author's last 30 days of Claude Code sessions, 0.2.4 vs 0.2.5 (numbers in
+  `docs/RESULTS.md`): blocks that became passes are all reads of the author's own repositories, nothing that posts
+  the identity passes.
+
+**gh repository arguments are read the way gh reads them.** A `-R`/`--repo` value or a positional repository is
+parsed like go-gh's `repository.Parse`: URLs with `https`, `http`, `git`, `ssh`, `git+ssh`, `git+https`, scp-like
+`git@host:owner/repo`, single-label and IP hosts, ports, `www.`, and `HOST/OWNER/REPO` without a dot. The owner is cut
+only when that argument goes to github.com; one that names another host, or that gh itself could not read, keeps it.
+gh's configuration folder (for the hosts it is logged in to) follows gh's order: `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`,
+then `%AppData%` on Windows, then `~/.config/gh`. Its `hosts.yml` is read with inline comments and quoted keys;
+only the shape gh itself writes is trusted (root mapping at column 0, one document, no tabs); anything else keeps
+the owner (gh's default host is then unknown).
+
+**Other**
+
+- `pyproject.toml`: the stale comment that called the PyPI name a placeholder is gone; Homepage URL added.
+- Project website on GitHub Pages: https://chrystianschutz.github.io/whoami-guard/ (`site/`, `pages.yml`).
+- `.gitattributes` keeps shell scripts LF.
+
 ## 0.3.0 (2026-12-14)
 
 - Run `whoami-guard-codex` to install or repair your Codex PreToolUse hook.

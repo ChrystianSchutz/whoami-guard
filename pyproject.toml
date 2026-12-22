@@ -3,16 +3,17 @@ requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
+# Published on PyPI as whoami-guard (since 0.1.1, 2026-10-31); the import name stays `egress_guard`.
 name = "whoami-guard"
-version = "0.3.0"
-description = "PreToolUse hook for Claude Code and Codex that stops coding agents from sending your own e-mail or name to outside services."
+version = "0.4.0"
+description = "Pre-tool hook for Claude Code, Codex, Gemini CLI, Cursor and Copilot that stops coding agents from sending your own e-mail or name to outside services."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Chrystian Schutz", email = "chrystian.schutz@gmail.com" }]
 requires-python = ">=3.12"
 dependencies = []
-keywords = ["claude-code", "codex", "hooks", "privacy", "pii", "dlp", "ai-agents"]
+keywords = ["claude-code", "codex", "gemini-cli", "cursor", "copilot", "hooks", "privacy", "pii", "dlp", "ai-agents"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
@@ -23,13 +24,15 @@ classifiers = [
 
 [project.urls]
 Source = "https://github.com/ChrystianSchutz/whoami-guard"
-Changelog = "https://github.com/ChrystianSchutz/whoami-guard/blob/main/CHANGELOG.md"
+Homepage = "https://chrystianschutz.github.io/whoami-guard/"
+Changelog ="https://github.com/ChrystianSchutz/whoami-guard/blob/main/CHANGELOG.md"
 
 [project.scripts]
 whoami-guard-codex = "egress_guard.codex:main"
 whoami-guard-hook = "egress_guard.hook:main"
 whoami-guard-shim = "egress_guard.shim:main"
 whoami-guard-allow = "egress_guard.allow:main"
+whoami-guard-doctor = "egress_guard.doctor:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

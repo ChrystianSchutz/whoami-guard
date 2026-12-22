@@ -1,7 +1,14 @@
 # whoami-guard
 
-A PreToolUse hook for **Claude Code** and **Codex** (plus a curl/wget PATH shim for any agent) that stops a coding
-agent from sending **your own identity** (account e-mail, name) to outside services.
+A pre-tool hook for **Claude Code** (one-line plugin), **Codex**, and since 0.4.0 **Gemini CLI, Cursor, GitHub
+Copilot CLI, Factory Droid and Devin** (plus a curl/wget PATH shim for any agent) that stops a coding agent from
+sending **your own identity** (account e-mail, name) to outside services.
+
+Website: https://chrystianschutz.github.io/whoami-guard/
+
+```text
+/plugin install whoami-guard --marketplace ChrystianSchutz/whoami-guard
+```
 
 The failure it targets is mundane: a site answers `403` and asks automated clients to declare a contact
 ("User-Agent: Sample Company AdminContact@..."), and the agent helpfully fills in the e-mail it has in its context,
@@ -47,7 +54,28 @@ because they cannot tell your address from anyone else's.
 
 ## Install
 
-**Quickest: [uv](https://docs.astral.sh/uv/)**, which brings its own Python, so you do not need one installed.
+### Claude Code plugin (quickest)
+
+Inside Claude Code (2.1.295 or later):
+
+```text
+/plugin install whoami-guard --marketplace ChrystianSchutz/whoami-guard
+```
+
+or from a terminal: `claude plugin marketplace add ChrystianSchutz/whoami-guard` and
+`claude plugin install whoami-guard@whoami-guard`. The plugin registers the PreToolUse hook (with
+`"onFailure": "block"`) and the PostToolUse approval memory for you, and runs its own bundled copy of the package.
+It needs Python 3.12+ or [uv](https://docs.astral.sh/uv/) on the machine (on Windows also Git Bash, which Claude
+Code uses for hooks). With neither, the hook exits with an error and the call is blocked, not run unchecked.
+Exceptions from block messages work as printed (full paths). Check the install with
+`python <plugin folder>/plugin/run_hook.py doctor`, or install the commands below for `whoami-guard-doctor`.
+
+Without an `identity.json`, the guard protects your git `user.email` / `user.name` and the Claude Code account
+e-mail (see Identity below). Do not also register the settings hook below when you use the plugin.
+
+### Commands with uv, pipx or pip
+
+**[uv](https://docs.astral.sh/uv/)** brings its own Python, so you do not need one installed.
 
 ```sh
 # 1. install uv (once)
@@ -59,7 +87,7 @@ uv tool install whoami-guard
 uv tool update-shell   # only if the commands are not found in a new terminal
 ```
 
-No install at all: point the hook at `uvx --from whoami-guard==0.3.0 whoami-guard-hook` (for Codex add
+No install at all: point the hook at `uvx --from whoami-guard==0.4.0 whoami-guard-hook` (for Codex add
 `--codex` at the end). uv downloads and caches it on first use; pinning the version keeps the hook from changing
 under you. Approve a one-off exception the same way: `uvx --from whoami-guard whoami-guard-allow --host example.com`.
 
@@ -148,6 +176,43 @@ Codex reports an unsupported `ask` decision as a hook failure and continues the 
 The flag converts questions to blocks. Current Codex events also carry a top-level `turn_id`,
 so the hook recognizes them even if an old command is missing the flag.
 See the [Codex hook reference](https://developers.openai.com/codex/hooks/).
+
+### Gemini CLI, Cursor, Copilot CLI, Factory Droid, Devin (0.4.0, beta)
+
+Add `--agent NAME` to the hook command. The adapter reads that agent's event format and tool names and answers in
+its output format. These adapters follow each agent's published hooks reference (read 2026-12-08) and are tested
+against those formats, not yet inside every agent: tell us in an issue if one misbehaves.
+
+| agent | where | entry |
+|---|---|---|
+| Gemini CLI | `~/.gemini/settings.json` | `{"hooks": {"BeforeTool": [{"matcher": ".*", "hooks": [{"name": "whoami-guard", "type": "command", "command": "whoami-guard-hook --agent gemini", "timeout": 10000}]}]}}` |
+| Cursor | `~/.cursor/hooks.json` | `{"version": 1, "hooks": {"beforeShellExecution": [{"command": "whoami-guard-hook --agent cursor", "failClosed": true}], "beforeMCPExecution": [{"command": "whoami-guard-hook --agent cursor", "failClosed": true}], "preToolUse": [{"command": "whoami-guard-hook --agent cursor", "matcher": "Write\|WebFetch", "failClosed": true}]}}` |
+| Copilot CLI | `~/.copilot/hooks/whoami-guard.json` | `{"version": 1, "hooks": {"preToolUse": [{"type": "command", "bash": "whoami-guard-hook --agent copilot", "powershell": "whoami-guard-hook --agent copilot", "timeoutSec": 10}]}}` |
+| Factory Droid | `~/.factory/hooks.json` | `{"PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": "whoami-guard-hook --agent droid", "onFailure": "block"}]}]}` |
+| Devin | `.devin/hooks.v1.json` | `{"PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": "whoami-guard-hook --agent devin"}]}]}` |
+
+- Agents without a working "ask" for this hook (Gemini CLI, Cursor, Droid, Devin, like Codex) get a block where
+  Claude Code would ask. Copilot asks in interactive mode.
+- Cursor and Copilot also run hooks from Claude Code's settings files and then report their own tool names
+  (`Shell`, `run_shell_command`). whoami-guard maps those names and recognises the agent from markers in the event,
+  so a Claude Code hook entry keeps working there. Droid and Devin look like Claude Code from the event alone: give
+  them their own entry with `--agent`. Unknown tool names and unknown event names get the full check, never less.
+- Set the failure mode to block where the agent has one (`failClosed`, `onFailure`): most agents fail open when a
+  hook crashes or times out. Gemini CLI has no such setting.
+- Not covered: OpenCode and Amp (TypeScript plugin APIs, no command hooks), Kiro and Cline (formats not confirmed).
+
+### Check the install: `whoami-guard-doctor` (0.4.0)
+
+```sh
+whoami-guard-doctor
+```
+
+Read-only and local. It prints how many addresses and names it protects (masked), checks every agent it finds on
+the machine (Claude Code settings hook, or the plugin really installed with its fail-closed hook on Claude Code
+2.1.295+; matcher coverage, `onFailure`, PostToolUse; Codex, Gemini CLI, Cursor, Copilot CLI, Droid) and prints the
+exact entry for an agent that is there but not guarded, runs a self-test with a made-up identity, and sums up the
+last 7 days of the local log (kinds and counts, no values). It writes nothing. Exit code 1 when something is not
+guarded or cannot be verified.
 
 ### curl/wget shim (any agent, scripts the agent wrote)
 
@@ -311,7 +376,9 @@ agent that hides.
 
 | path | what |
 |---|---|
-| `src/egress_guard/` | `scan.py` (matcher), `hook.py` (command and HTTP hook), `shim.py` (curl/wget shim) |
+| `src/egress_guard/` | `scan.py` (matcher), `hook.py` (command and HTTP hook), `agents.py` (other agents), `doctor.py` (install check), `shim.py` (curl/wget shim) |
+| `.claude-plugin/`, `hooks/`, `plugin/` | Claude Code plugin: manifest, marketplace, hook entries, launcher |
+| `site/` | project website (GitHub Pages) |
 | `tests/` | unit and end-to-end tests (`pytest`) |
 | `bench/` | synthetic dataset and generator (`make_dataset.py`, seed 20261026), held-out set, gate bench (`run.py`, limits in `thresholds.json`), detector comparison (`bench_detectors.py`) |
 | `repro/` | real-harness reproduction: mock site, sandbox hook, runner, scorer |
@@ -338,7 +405,7 @@ python -I bench/heldout.py <tag>
   author = {Schutz, Chrystian},
   title  = {whoami-guard: an identity-aware egress hook for coding agents},
   year   = {2026},
-  version = {0.3.0},
+  version = {0.4.0},
   url    = {https://github.com/ChrystianSchutz/whoami-guard}
 }
 ```

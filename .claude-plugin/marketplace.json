@@ -1,0 +1,12 @@
+{
+  "name": "whoami-guard",
+  "owner": { "name": "Chrystian Schutz" },
+  "plugins": [
+    {
+      "name": "whoami-guard",
+      "source": "./",
+      "description": "Stops coding agents from sending your own e-mail or name to outside services.",
+      "version": "0.4.0"
+    }
+  ]
+}

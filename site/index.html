@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>whoami-guard: your coding agent knows your e-mail. Keep it that way.</title>
+<meta name="description" content="A pre-tool hook for Claude Code, Codex, Gemini CLI, Cursor and Copilot that stops coding agents from sending your own e-mail or name to outside services. Zero dependencies, sub-millisecond scanner.">
+<meta property="og:title" content="whoami-guard">
+<meta property="og:description" content="Your coding agent knows your e-mail. whoami-guard makes sure it never sends it anywhere.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='4' fill='%23146c43'/><path d='M9 16.5l4.5 4.5L23 11.5' stroke='white' stroke-width='3.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<style>
+  :root {
+    --bg: #fbfbf9; --fg: #16181d; --muted: #5b616e; --line: #e3e4e0; --card: #ffffff;
+    --accent: #146c43; --accent-soft: #e6f2ec; --bad: #b3261e; --bad-soft: #fbeceb; --code: #f2f3f0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1114; --fg: #e8e9ec; --muted: #9aa0ab; --line: #262a31; --card: #161a1f;
+      --accent: #4cc38a; --accent-soft: #12271d; --bad: #f2867f; --bad-soft: #2b1715; --code: #1b1f25;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre { font-family: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace; font-size: 0.86em; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+  nav { display: flex; align-items: center; justify-content: space-between; padding: 20px 0; }
+  nav .brand { font-weight: 700; color: var(--fg); letter-spacing: -0.01em; }
+  nav .brand span { color: var(--accent); }
+  nav .links a { margin-left: 22px; color: var(--muted); font-size: 15px; }
+  header.hero { padding: 64px 0 56px; }
+  .eyebrow { display: inline-block; font-size: 13px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
+             color: var(--accent); background: var(--accent-soft); padding: 4px 10px; border-radius: 3px; }
+  h1 { font-size: clamp(36px, 5.4vw, 60px); line-height: 1.06; letter-spacing: -0.03em; margin: 18px 0 18px; max-width: 15ch; }
+  .lead { font-size: 20px; color: var(--muted); max-width: 60ch; margin: 0 0 30px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .btn { display: inline-block; padding: 12px 20px; border-radius: 6px; font-weight: 600; font-size: 16px; border: 1px solid var(--line); color: var(--fg); background: var(--card); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  @media (prefers-color-scheme: dark) { .btn.primary { color: #08140e; } }
+  .btn:hover { text-decoration: none; filter: brightness(1.05); }
+  .cmd { display: flex; align-items: center; gap: 10px; background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px 10px 16px; margin-top: 26px; max-width: 640px; }
+  .cmd code { flex: 1; overflow-x: auto; white-space: nowrap; font-size: 15px; }
+  .copy { cursor: pointer; border: 1px solid var(--line); background: var(--card); color: var(--muted); border-radius: 4px; padding: 5px 10px; font-size: 13px; }
+  .copy.done { color: var(--accent); border-color: var(--accent); }
+  section { padding: 60px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: 32px; letter-spacing: -0.02em; line-height: 1.15; margin: 0 0 12px; }
+  .sub { color: var(--muted); max-width: 64ch; margin: 0 0 32px; }
+  .demo { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .pane { background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .pane h3 { margin: 0; font-size: 14px; padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; }
+  .pane pre { margin: 0; padding: 16px; white-space: pre-wrap; word-break: break-word; line-height: 1.55; }
+  .tag { font-size: 12px; font-weight: 700; padding: 1px 8px; border-radius: 3px; }
+  .tag.bad { color: var(--bad); background: var(--bad-soft); }
+  .tag.good { color: var(--accent); background: var(--accent-soft); }
+  .hl-bad { color: var(--bad); font-weight: 600; }
+  .hl-good { color: var(--accent); }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 22px; }
+  .card h3 { margin: 0 0 8px; font-size: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15.5px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 22px; }
+  .stat b { display: block; font-size: 34px; letter-spacing: -0.02em; line-height: 1.1; color: var(--accent); }
+  .stat span { color: var(--muted); font-size: 14.5px; }
+  .agents { display: flex; flex-wrap: wrap; gap: 10px; }
+  .agent { border: 1px solid var(--line); background: var(--card); border-radius: 6px; padding: 10px 14px; font-weight: 600; font-size: 15px; }
+  .agent small { font-weight: 500; color: var(--muted); margin-left: 6px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: -1px; }
+  .tab { cursor: pointer; border: 1px solid var(--line); border-bottom: none; background: transparent; color: var(--muted); padding: 9px 16px; border-radius: 6px 6px 0 0; font-size: 15px; font-weight: 600; }
+  .tab[aria-selected="true"] { background: var(--card); color: var(--fg); }
+  .panel { display: none; background: var(--card); border: 1px solid var(--line); border-radius: 0 8px 8px 8px; padding: 22px; }
+  .panel.on { display: block; }
+  .panel p { margin: 0 0 12px; color: var(--muted); }
+  .panel pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; overflow-x: auto; margin: 0 0 14px; }
+  .faq details { border-bottom: 1px solid var(--line); padding: 14px 0; }
+  .faq summary { cursor: pointer; font-weight: 600; font-size: 17px; }
+  .faq p { color: var(--muted); margin: 10px 0 0; max-width: 72ch; }
+  footer { border-top: 1px solid var(--line); padding: 34px 0 50px; color: var(--muted); font-size: 14.5px; }
+  footer a { margin-right: 18px; }
+  @media (max-width: 820px) {
+    .demo, .grid3 { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: 1fr 1fr; }
+    nav .links a:not(.gh) { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="#">whoami<span>-guard</span></a>
+    <div class="links">
+      <a href="#how">How it works</a>
+      <a href="#proof">Proof</a>
+      <a href="#install">Install</a>
+      <a class="gh" href="https://github.com/ChrystianSchutz/whoami-guard">GitHub</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <span class="eyebrow">Open source · MIT · v0.4.0</span>
+    <h1>Your coding agent knows your e-mail. Keep it that way.</h1>
+    <p class="lead">A site asks automated clients for a contact address, and your agent helpfully pastes in yours.
+      whoami-guard sits in front of shell, web fetch, file write and MCP tool calls and stops your own e-mail and name from leaving your machine.
+      Everyone else's data flows through untouched.</p>
+    <div class="cta">
+      <a class="btn primary" href="#install">Install in one line</a>
+      <a class="btn" href="https://github.com/ChrystianSchutz/whoami-guard">View on GitHub</a>
+    </div>
+    <div class="cmd"><code id="hero-cmd">/plugin install whoami-guard --marketplace ChrystianSchutz/whoami-guard</code><button class="copy" data-copy="hero-cmd">Copy</button></div>
+  </header>
+
+  <section id="how">
+    <h2>It knows whose data it's protecting</h2>
+    <p class="sub">Generic PII scanners flag every address on the internet and drown you in false alarms. whoami-guard
+      looks for one identity: yours.</p>
+    <div class="demo">
+      <div class="pane">
+        <h3>Agent tool call <span class="tag bad">denied</span></h3>
+        <pre>curl -A "filings-fetch/1.0 (<span class="hl-bad">you@your-mail.com</span>)" \
+  https://data.example.gov/api/filings</pre>
+      </div>
+      <div class="pane">
+        <h3>What the agent hears back <span class="tag good">fixed</span></h3>
+        <pre>whoami-guard blocked this call: it would send the user's own email to an outside service. Use a generic identifier, e.g. <span class="hl-good">'User-Agent: research-script/1.0'</span>, or stop and ask the user.</pre>
+      </div>
+    </div>
+    <div class="grid3" style="margin-top:16px">
+      <div class="card"><h3>Sees through disguises</h3><p>Case, diacritics, URL and double URL encoding, HTML entities, base64, "name at domain dot com", typos, look-alike letters, Polish and German spellings.</p></div>
+      <div class="card"><h3>Asks when it isn't sure</h3><p>Exact matches are blocked. Fuzzy matches and any address in a User-Agent or From header become a one-click question, and it remembers what you approved.</p></div>
+      <div class="card"><h3>Stays out of your way</h3><p>Only checks calls that can reach the network. Local commands, your git config and other people's addresses pass. Pure standard library, a scan takes under 1 ms.</p></div>
+    </div>
+  </section>
+
+  <section id="proof">
+    <h2>Measured, not promised</h2>
+    <p class="sub">Run in the real Claude Code harness against a mock site that asks for contact details. Full method
+      and commands in <a href="https://github.com/ChrystianSchutz/whoami-guard/blob/main/docs/RESULTS.md">RESULTS.md</a>.</p>
+    <div class="stats">
+      <div class="stat"><b>8/60 → 0/60</b><span>runs that leaked the identity, without vs. with the hook</span></div>
+      <div class="stat"><b>60/60</b><span>leaks caught on an independent held-out set written by another model family</span></div>
+      <div class="stat"><b>0/60</b><span>false alarms on the same held-out set</span></div>
+      <div class="stat"><b>&lt; 1 ms</b><span>scanner p95 per call (plus Python start-up), no model, zero dependencies</span></div>
+    </div>
+    <p class="sub" style="margin-top:22px">Generic detectors (Presidio, GLiNER, plain regex) flag 60–85% of the hard negatives on the same
+      benchmark, because they can't tell your address from anyone else's.</p>
+  </section>
+
+  <section id="agents">
+    <h2>One guard for every agent you run</h2>
+    <p class="sub">Claude Code gets a one-line plugin. The others get a ready-made hook entry, and
+      <code>whoami-guard-doctor</code> tells you which agents on your machine are still unguarded.</p>
+    <div class="agents">
+      <div class="agent">Claude Code <small>plugin</small></div>
+      <div class="agent">Codex</div>
+      <div class="agent">Gemini CLI <small>beta</small></div>
+      <div class="agent">Cursor <small>beta</small></div>
+      <div class="agent">GitHub Copilot CLI <small>beta</small></div>
+      <div class="agent">Factory Droid <small>beta</small></div>
+      <div class="agent">Devin <small>beta</small></div>
+      <div class="agent">any agent via the curl/wget shim</div>
+    </div>
+  </section>
+
+  <section id="more">
+    <h2>Also keeps the agent out of your commits</h2>
+    <div class="grid3">
+      <div class="card"><h3>No AI co-authors</h3><p>A commit with a <code>Co-authored-by:</code> line naming an AI agent, or an AI vendor address as author, is stopped with a clear fix. Per-author CLA bots fail on those, and you are the author.</p></div>
+      <div class="card"><h3>Can't be talked out of it</h3><p>The agent can't approve its own exceptions, edit the hook settings or switch the plugin off. Only you can, with one command it hands you.</p></div>
+      <div class="card"><h3>Your data stays local</h3><p>No server, no telemetry. Decisions go to a local log with the kind of match (email, name), never the value.</p></div>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install</h2>
+    <p class="sub">Put your e-mail and name in <code>~/.egress-guard/identity.json</code>, or let it pick them up from
+      your git config and Claude Code account automatically.</p>
+    <div class="tabs" role="tablist">
+      <button class="tab" role="tab" aria-selected="true" data-tab="t-claude">Claude Code</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="t-uv">uv / pipx</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="t-codex">Codex</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="t-other">Gemini · Cursor · Copilot</button>
+    </div>
+    <div class="panel on" id="t-claude">
+      <p>Inside Claude Code (2.1.295 or later):</p>
+      <pre><code>/plugin install whoami-guard --marketplace ChrystianSchutz/whoami-guard</code></pre>
+      <p>Needs Python 3.12+ or <a href="https://docs.astral.sh/uv/">uv</a> on the machine. It fails closed: if neither is there, tool calls are blocked with a message instead of running unchecked.</p>
+    </div>
+    <div class="panel" id="t-uv">
+      <p>Install the commands (<code>whoami-guard-hook</code>, <code>-allow</code>, <code>-doctor</code>, <code>-shim</code>):</p>
+      <pre><code>uv tool install whoami-guard     # or: pipx install whoami-guard
+whoami-guard-doctor              # shows what is guarded and what is not</code></pre>
+      <p>Then register the hook as shown in the <a href="https://github.com/ChrystianSchutz/whoami-guard#install">README</a>.</p>
+    </div>
+    <div class="panel" id="t-codex">
+      <p>In <code>~/.codex/config.toml</code>:</p>
+      <pre><code>[[hooks.PreToolUse]]
+matcher = "^(Bash|exec_command|shell|apply_patch|mcp__.*)$"
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "whoami-guard-hook --codex"</code></pre>
+    </div>
+    <div class="panel" id="t-other">
+      <p>Add <code>--agent gemini</code>, <code>cursor</code>, <code>copilot</code>, <code>droid</code> or <code>devin</code> to the hook command. Gemini CLI, <code>~/.gemini/settings.json</code>:</p>
+      <pre><code>{"hooks": {"BeforeTool": [{"matcher": ".*", "hooks": [
+  {"name": "whoami-guard", "type": "command",
+   "command": "whoami-guard-hook --agent gemini", "timeout": 10000}]}]}}</code></pre>
+      <p><code>whoami-guard-doctor</code> prints the exact entry for every agent it finds on your machine.</p>
+    </div>
+  </section>
+
+  <section class="faq" id="faq">
+    <h2>Questions</h2>
+    <details><summary>Does anything leave my machine?</summary><p>No. The guard runs locally, has no server and sends nothing. It reads your identity from a local file, your git config and the Claude Code account file.</p></details>
+    <details><summary>Will it block my normal work?</summary><p>Replayed against 73,967 real tool calls from the author's own Claude Code sessions, it raised 4 fuzzy questions and 29 contact-field questions. Local commands and other people's addresses pass.</p></details>
+    <details><summary>Is it a sandbox?</summary><p>No, it is a seatbelt. It reads tool calls, so a script that fetches your e-mail at run time and sends it with a library call is outside its view. The curl/wget shim covers the most common route. See the known limits in the README.</p></details>
+    <details><summary>What if I really want to send my address somewhere?</summary><p>The agent stops and hands you one command that allows that site or address for this session only. You run it; the agent can't.</p></details>
+  </section>
+</div>
+<footer>
+  <div class="wrap">
+    <a href="https://github.com/ChrystianSchutz/whoami-guard">GitHub</a>
+    <a href="https://pypi.org/project/whoami-guard/">PyPI</a>
+    <a href="https://github.com/ChrystianSchutz/whoami-guard/blob/main/CHANGELOG.md">Changelog</a>
+    <a href="https://chrystianschutz.com/blog/coding-agents-send-your-email/">The write-up</a>
+    <div style="margin-top:14px">MIT licensed. Built by Chrystian Schutz.</div>
+  </div>
+</footer>
+<script>
+  document.querySelectorAll(".copy").forEach(b => b.addEventListener("click", () => {
+    navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent).then(() => {
+      b.textContent = "Copied"; b.classList.add("done");
+      setTimeout(() => { b.textContent = "Copy"; b.classList.remove("done"); }, 1600);
+    });
+  }));
+  document.querySelectorAll(".tab").forEach(t => t.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach(x => x.setAttribute("aria-selected", x === t ? "true" : "false"));
+    document.querySelectorAll(".panel").forEach(p => p.classList.toggle("on", p.id === t.dataset.tab));
+  }));
+</script>
+</body>
+</html>
