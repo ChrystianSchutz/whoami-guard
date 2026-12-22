@@ -820,7 +820,8 @@ def _host_helps(ident: Identity, event: dict, hosts: list[str], strict: bool, co
     if not hosts or len(json.dumps(inp)) > FUZZY_MAX:
         return False
     after = scan_tool_call(str(event.get("tool_name") or ""), inp,
-                           replace(ident, allow_hosts=list(ident.allow_hosts) + hosts), strict, cwd=event.get("cwd"))
+                           replace(ident, allow_hosts=list(ident.allow_hosts) + hosts), strict, cwd=event.get("cwd"),
+                           allow_loopback_curl=True)
     return not after or (not codex and all("@" in f.kind for f in after))
 
 
@@ -931,7 +932,7 @@ def decide(event: dict, ident: Identity, strict: bool) -> dict:
         ident = replace(ident, allow_emails=ident.allow_emails + list(rec.get("emails", [])),
                         allow_hosts=ident.allow_hosts + list(rec.get("hosts", [])))
     found = scan_tool_call(event.get("tool_name", ""), event.get("tool_input", {}), ident, strict,
-                           cwd=event.get("cwd"))
+                           cwd=event.get("cwd"), allow_loopback_curl=True)
     mode = str(rec.get("mode") or "") or os.environ.get("EGRESS_GUARD_MODE", "").strip().lower()
     codex = _is_codex(event)
     approved, memo, data, epoch = 0, [], None, ""

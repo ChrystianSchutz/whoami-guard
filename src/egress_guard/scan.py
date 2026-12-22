@@ -1366,11 +1366,194 @@ def _own_only_stage(stage: str, own_hosts: list[str], chain_text: str, depth: in
     return False
 
 
-def _own_only_chain(segs: list[str], own_hosts: list[str]) -> bool:
-    """True when every segment in the scanned shell chain talks only to own hosts (never curl/nc/third-party ssh)."""
+_CURL_LOOPBACK_NO_ARG_SHORT = frozenset("sSfivIqkNg")
+_CURL_LOOPBACK_VALUE_SHORT = frozenset("XHdmoA")
+_CURL_LOOPBACK_NO_ARG_LONG = frozenset({
+    "--silent", "--show-error", "--fail", "--fail-with-body", "--include",
+    "--head", "--verbose", "--insecure", "--no-buffer", "--globoff",
+    "--http1.1", "--http2", "--disable",
+})
+_CURL_LOOPBACK_VALUE_LONG = frozenset({
+    "--request", "--header", "--data", "--data-raw", "--data-binary",
+    "--data-urlencode", "--max-time", "--connect-timeout", "--output",
+    "--user-agent",
+})
+_CURL_LOOPBACK_BINS = frozenset({"curl", "/usr/bin/curl"})
+_CURL_SENSITIVE_PATH = re.compile(r"(?:curlrc|\.netrc|\.ssh(?:[/\s'\"]|$)|/dev/(?:tcp|udp)/)", re.IGNORECASE)
+_LOCALHOST_LABEL = re.compile(r"^[a-z0-9-]+$")
+_RAW_SAFE_REDIR = re.compile(
+    r"(?:[12]?>&[12]|[12]?>>?[ \t]*([#%+,\-./0-9:=@A-Z^_a-z]+))(?=$|[\s;|&()])",
+    re.ASCII,
+)
+
+
+def _strip_safe_curl_stage(stage: str) -> str | None:
+    """Validate raw single-stage `curl` syntax and strip plain ASCII stdout/stderr redirections."""
+    if not stage or any(ord(c) < 0x20 or ord(c) == 0x7F for c in stage):
+        return None
+    out: list[str] = []
+    in_sq = in_dq = False
+    i = 0
+    n = len(stage)
+    while i < n:
+        ch = stage[i]
+        if in_sq:
+            if ch in "<>":
+                return None
+            if ch == "'":
+                in_sq = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\":
+            return None
+        if ch == '"':
+            in_dq = not in_dq
+            out.append(ch)
+            i += 1
+            continue
+        if in_dq:
+            if ch in "<>$`":
+                return None
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch in "<|&;$`{}*?[~()":
+            return None
+        if ch == ">" and i > 0 and stage[i - 1].isdigit():
+            return None
+        if ch == ">" or (ch in "12" and i + 1 < n and stage[i + 1] == ">" and (i == 0 or stage[i - 1].isspace())):
+            m = _RAW_SAFE_REDIR.match(stage, i)
+            if not m:
+                return None
+            target = m.group(1)
+            if target is not None and _CURL_SENSITIVE_PATH.search(target):
+                return None
+            out.append(" ")
+            i = m.end()
+            continue
+        out.append(ch)
+        i += 1
+    return None if (in_sq or in_dq) else "".join(out)
+
+
+def _is_strict_loopback_url(raw: str) -> bool:
+    if not raw or any(ch.isspace() or ch == "\\" or ord(ch) < 0x20 for ch in raw):
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if "@" in parsed.netloc or any(ch in parsed.netloc for ch in "%{}*?"):
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    if "[" in parsed.netloc or "]" in parsed.netloc:
+        host_part = parsed.netloc.rsplit(":", 1)[0] if not parsed.netloc.endswith("]") else parsed.netloc
+        if host_part != f"[{host}]":
+            return False
+    norm = host.lower().rstrip(".")
+    if norm == "localhost" or norm.endswith(".localhost"):
+        return all(_LOCALHOST_LABEL.match(lbl) for lbl in norm.split("."))
+    try:
+        return ipaddress.ip_address(norm).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_standalone_loopback_curl(raw_cmd: str) -> bool:
+    """True only when the entire shell command is one `curl` / `/usr/bin/curl` call to strict loopback URLs.
+
+    Single-stage only (no chains, pipes, substitutions, escapes, control chars, or non-ASCII redirect targets).
+    Assumes no pre-existing `~/.curlrc` proxy, inherited `*_proxy` env, prior-turn SSH tunnel, or planted
+    `curl` earlier in `PATH`; callers may pass `-q` / `--disable` and `--proxy ""` to neutralize proxy config.
+    """
+    cleaned = _strip_safe_curl_stage(raw_cmd.strip())
+    if cleaned is None or _has_publishes_anywhere(raw_cmd) or _CURL_SENSITIVE_PATH.search(raw_cmd):
+        return False
+    parsed = _split_stage_tokens(cleaned)
+    if not parsed:
+        return False
+    envs, argv = parsed
+    if envs or argv[0] not in _CURL_LOOPBACK_BINS:
+        return False
+    if any(_CURL_SENSITIVE_PATH.search(tok) for tok in argv):
+        return False
+    urls: list[str] = []
+    i = 1
+    end_opts = False
+    while i < len(argv):
+        tok = argv[i]
+        if end_opts:
+            urls.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            end_opts = True
+            i += 1
+            continue
+        if tok.startswith("--"):
+            opt, has_eq, val = tok.partition("=")
+            if opt in _CURL_LOOPBACK_NO_ARG_LONG and not has_eq:
+                i += 1
+                continue
+            if opt in ("--url", "--proxy") or opt in _CURL_LOOPBACK_VALUE_LONG:
+                if not has_eq:
+                    if i + 1 >= len(argv):
+                        return False
+                    val = argv[i + 1]
+                    i += 1
+                if opt == "--url":
+                    urls.append(val)
+                elif opt == "--proxy" and val != "":
+                    return False
+                i += 1
+                continue
+            return False
+        if tok.startswith("-") and tok != "-":
+            flags = tok[1:]
+            j = 0
+            while j < len(flags):
+                ch = flags[j]
+                if ch in _CURL_LOOPBACK_NO_ARG_SHORT:
+                    j += 1
+                    continue
+                if ch in _CURL_LOOPBACK_VALUE_SHORT:
+                    if j + 1 >= len(flags):
+                        if i + 1 >= len(argv):
+                            return False
+                        i += 1
+                    break
+                return False
+            i += 1
+            continue
+        urls.append(tok)
+        i += 1
+    return bool(urls) and all(_is_strict_loopback_url(u) for u in urls)
+
+
+def _own_only_chain(segs: list[str], own_hosts: list[str], raw_joined: str = "", *,
+                    allow_loopback_curl: bool = False) -> bool:
+    """True when every segment in the scanned shell chain talks only to own hosts, or the entire Bash command is one
+    standalone strict loopback `curl` call."""
     joined = "\n".join(segs)
     if len(joined) > FUZZY_MAX:
         return False
+    if (allow_loopback_curl and len(segs) == 1 and raw_joined.strip() == segs[0].strip()
+            and _is_standalone_loopback_curl(raw_joined)):
+        return True
     for seg in segs:
         if _NON_LOGIN_NET.search(seg) or _has_publishes_anywhere(seg):
             return False
@@ -1436,7 +1619,7 @@ def _name_view(t: str, ident: Identity, cut: re.Pattern | None, own_ok: bool) ->
 
 
 def scan_tool_call(tool_name: str, tool_input, ident: Identity, strict: bool = False,
-                   cwd: str | None = None) -> list[Finding]:
+                   cwd: str | None = None, *, allow_loopback_curl: bool = False) -> list[Finding]:
     """Findings for one PreToolUse event (Claude Code and Codex send the same tool_name / tool_input shape)."""
     shell = tool_name in SHELL_TOOLS and not strict
     skip = ("description",) if shell else (
@@ -1454,7 +1637,10 @@ def scan_tool_call(tool_name: str, tool_input, ident: Identity, strict: bool = F
         if not texts:
             return []
         texts = [_strip_local_cloudstorage(t, ident.own_hosts) for t in texts]
-        own_ok = _own_only_chain(texts, ident.own_hosts)
+        own_ok = _own_only_chain(
+            texts, ident.own_hosts, raw_joined=joined,
+            allow_loopback_curl=(allow_loopback_curl and tool_name == "Bash"),
+        )
     if not strict and _is_local_file_write(tool_name, tool_input, joined):
         return []
     host_ok = bool(ident.allow_hosts) and host_allowed(joined, ident.allow_hosts)
@@ -1472,7 +1658,8 @@ def scan_tool_call(tool_name: str, tool_input, ident: Identity, strict: bool = F
         # a shell line can name an allowed host and still send elsewhere (pipes, substitutions, git host:path;
         # release review 2026-10-30), so an allowed host in a shell command turns a block into a question
         return [Finding(f.kind + "@host", f.needle, f.where)
-                for f in scan_tool_call(tool_name, tool_input, replace(ident, allow_hosts=[]), strict, cwd)]
+                for f in scan_tool_call(tool_name, tool_input, replace(ident, allow_hosts=[]), strict, cwd,
+                                        allow_loopback_curl=allow_loopback_curl)]
     needles = ident.needles()
     ignore = safe_ignore(ident)
     cut = re.compile("|".join(re.escape(x) for x in ignore), re.IGNORECASE) if ignore else None
